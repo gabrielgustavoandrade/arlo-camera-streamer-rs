@@ -610,6 +610,15 @@ pub struct CooldownConfig {
     /// the relay at `max_continuous_live` instead.
     #[serde(default = "default_user_view_probe")]
     pub user_view_probe_secs: u64,
+    /// How long a session started by a manual wake (`POST
+    /// /admin/cameras/{id}/wake`, MQTT) is held, in seconds, counted from
+    /// the moment the live picture is attached. Motion silence
+    /// (`debounce_secs`) does not end such a session; `idle`, the daily
+    /// budget and a lost source still do. Never longer than
+    /// `max_continuous_live`. The default is the session length the web
+    /// viewer counts down (5 minutes).
+    #[serde(default = "default_manual_live")]
+    pub manual_live_secs: u64,
 }
 
 impl Default for CooldownConfig {
@@ -620,6 +629,7 @@ impl Default for CooldownConfig {
             daily_live_budget: 0,
             budget_reset: default_budget_reset(),
             user_view_probe_secs: default_user_view_probe(),
+            manual_live_secs: default_manual_live(),
         }
     }
 }
@@ -649,6 +659,7 @@ impl CooldownConfig {
         };
         bounded("debounce_secs", self.debounce_secs, 1)?;
         bounded("max_continuous_live", self.max_continuous_live, 1)?;
+        bounded("manual_live_secs", self.manual_live_secs, 1)?;
         bounded("daily_live_budget", self.daily_live_budget, 0)?;
         bounded("user_view_probe_secs", self.user_view_probe_secs, 0)
     }
@@ -752,6 +763,9 @@ const fn default_debounce() -> u64 {
     60
 }
 const fn default_max_continuous_live() -> u64 {
+    300
+}
+const fn default_manual_live() -> u64 {
     300
 }
 const fn default_user_view_probe() -> u64 {
@@ -939,6 +953,7 @@ mod tests {
         let c = CooldownConfig::default();
         assert_eq!(c.debounce_secs, 60);
         assert_eq!(c.max_continuous_live, 300);
+        assert_eq!(c.manual_live_secs, 300);
         assert_eq!(c.daily_live_budget, 0);
         assert_eq!(c.budget_reset, "00:00");
         assert_eq!(c.user_view_probe_secs, 60);

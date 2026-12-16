@@ -207,6 +207,14 @@ pub struct CameraOrchestrator {
     /// When a failed notice update may be retried by time; `None` once an
     /// update succeeds (or none is pending). See [`USER_VIEW_NOTICE_RETRY`].
     notice_retry_after: Option<Instant>,
+    /// How long a manually woken session is held: `manual_live_secs`,
+    /// never past `max_continuous_live`.
+    manual_hold: Duration,
+    /// The current activation was asked for by a manual wake.
+    manual_requested: bool,
+    /// When the running manually woken session ends; `Some` iff live with
+    /// one. Motion silence does not end it.
+    manual_until: Option<Instant>,
     /// What the current `Activating` / `Live` session shows (ADR 0007);
     /// `None` outside a session.
     session_source: Option<LiveSource>,
@@ -321,6 +329,14 @@ impl CameraOrchestrator {
             user_view_until: None,
             user_view_notice: false,
             notice_retry_after: None,
+            manual_hold: Duration::from_secs(
+                config
+                    .cooldown
+                    .manual_live_secs
+                    .min(config.cooldown.max_continuous_live),
+            ),
+            manual_requested: false,
+            manual_until: None,
             session_source: None,
             user_view_retry_after: None,
             relay_cap: Duration::from_secs(config.cooldown.max_continuous_live),
@@ -534,6 +550,13 @@ impl CameraOrchestrator {
                 let Some(signal) = self.motion_signal(ADMIN_WAKE_TRIGGER) else {
                     return;
                 };
+                // A wake that starts (or joins a starting) session asks for
+                // it to be held. One during a running motion session only
+                // extends it, as before: viewers repeat the wake as a
+                // keep-alive.
+                if self.state != CameraState::Live {
+                    self.manual_requested = true;
+                }
                 if let Err(e) = self.process_signals(VecDeque::from([signal])).await {
                     warn!(error = %e, "manual-wake failed");
                 }
@@ -579,7 +602,9 @@ impl CameraOrchestrator {
             // A motion session ends at the cooldown, the cap, or the moment
             // the daily quota runs out — whichever comes first.
             CameraState::Live => {
-                let by_debouncer = self.debouncer.next_deadline(now());
+                let by_debouncer = self
+                    .manual_until
+                    .or_else(|| self.debouncer.next_deadline(now()));
                 let by_budget = self
                     .budget
                     .remaining(moment())
@@ -947,6 +972,11 @@ impl CameraOrchestrator {
                     self.metrics
                         .record_budget(&self.camera_id, BudgetDecision::Denied);
                     StateTransition::BudgetExhausted
+                } else if let Some(until) = self.manual_until {
+                    if now() < until {
+                        return Ok(());
+                    }
+                    StateTransition::MaxLiveExceeded
                 } else {
                     match self.debouncer.poll(now()) {
                         DebouncerVerdict::DebounceExpired => StateTransition::CooldownExpired,
@@ -1028,6 +1058,10 @@ impl CameraOrchestrator {
             if !matches!(to, CameraState::Live) {
                 self.live = None;
                 self.relay_deadline = None;
+                self.manual_until = None;
+            }
+            if !matches!(to, CameraState::Live | CameraState::Activating) {
+                self.manual_requested = false;
             }
             // Every entry into `Failed` arms the backoff, whatever the
             // previous state: an `Offline` report while idle used to enter
@@ -1132,6 +1166,9 @@ impl CameraOrchestrator {
                     self.relay_deadline = Some(now() + segment);
                 } else {
                     self.live_attached_at = Some(now());
+                    if self.manual_requested {
+                        self.manual_until = Some(now() + self.manual_hold);
+                    }
                     self.debouncer.on_live_attached(now());
                     self.budget.on_live_started(moment());
                 }
@@ -1969,6 +2006,7 @@ mod tests {
                 daily_live_budget: 0,
                 budget_reset: "00:00".to_string(),
                 user_view_probe_secs: probe,
+                manual_live_secs: max,
             },
             video_encoder: None,
             bitrate_kbps: None,
@@ -3441,6 +3479,154 @@ mod tests {
         assert_eq!(wake(&admin_tx).await, WakeOutcome::Accepted);
         tokio::task::yield_now().await;
         assert_eq!(sr.call_count().await, 2, "accepted wake activates");
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    /// Wake a camera over the admin mailbox.
+    async fn admin_wake(admin_tx: &mpsc::Sender<crate::admin::AdminCommand>) -> WakeOutcome {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        admin_tx
+            .send(crate::admin::AdminCommand::ManualWake { reply })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+
+    async fn advance_secs(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        settle().await;
+    }
+
+    async fn detached(media: &RecordingMedia) -> bool {
+        media.calls().await.contains(&MediaCall::DetachLive)
+    }
+
+    fn manual_cfg(manual: u64, max: u64) -> CameraConfig {
+        let mut cfg = camera_cfg(60, max);
+        cfg.cooldown.manual_live_secs = manual;
+        cfg
+    }
+
+    /// A manual wake is held for `manual_live_secs`, far past the 60 s
+    /// motion debounce, and then ends on its own.
+    #[tokio::test(start_paused = true)]
+    async fn manual_wake_session_lasts_the_manual_length() {
+        let cfg = manual_cfg(300, 300);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, _tx, admin_tx, token) = build_with_admin(&cfg, sr.clone(), media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        assert_eq!(admin_wake(&admin_tx).await, WakeOutcome::Accepted);
+        settle().await;
+        advance_secs(299).await;
+        assert!(!detached(&media).await, "still live at 299 s");
+        advance_secs(2).await;
+        assert!(detached(&media).await, "ends after 300 s");
+        assert_eq!(sr.call_count().await, 1);
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    /// Keep-alive wakes during the session do not lengthen it.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_wakes_do_not_extend_a_manual_session() {
+        let cfg = manual_cfg(120, 300);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, _tx, admin_tx, token) = build_with_admin(&cfg, sr, media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        admin_wake(&admin_tx).await;
+        settle().await;
+        for _ in 0..4 {
+            advance_secs(25).await;
+            assert_eq!(admin_wake(&admin_tx).await, WakeOutcome::Accepted);
+            settle().await;
+        }
+        assert!(!detached(&media).await, "live at 100 s");
+        advance_secs(21).await;
+        assert!(detached(&media).await, "ends at 120 s despite the wakes");
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_length_never_exceeds_max_continuous_live() {
+        let cfg = manual_cfg(600, 90);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, _tx, admin_tx, token) = build_with_admin(&cfg, sr, media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        admin_wake(&admin_tx).await;
+        settle().await;
+        advance_secs(89).await;
+        assert!(!detached(&media).await);
+        advance_secs(2).await;
+        assert!(detached(&media).await);
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    /// `idle` ends a manual session at once, and the hold does not leak
+    /// into the next motion session.
+    #[tokio::test(start_paused = true)]
+    async fn force_idle_ends_a_manual_session_early() {
+        let cfg = manual_cfg(300, 300);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer()), Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, tx, admin_tx, token) = build_with_admin(&cfg, sr.clone(), media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        admin_wake(&admin_tx).await;
+        settle().await;
+        advance_secs(10).await;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        admin_tx
+            .send(crate::admin::AdminCommand::ForceIdle { reply })
+            .await
+            .unwrap();
+        rx.await.unwrap();
+        settle().await;
+        assert!(detached(&media).await);
+
+        send(&tx, motion()).await;
+        settle().await;
+        assert_eq!(sr.call_count().await, 2);
+        advance_secs(61).await;
+        assert!(
+            detached(&media).await,
+            "the motion session ends at its debounce"
+        );
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    /// A wake while a motion session runs only refreshes its debounce.
+    #[tokio::test(start_paused = true)]
+    async fn wake_during_a_motion_session_does_not_hold_it() {
+        let cfg = manual_cfg(300, 300);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, tx, admin_tx, token) = build_with_admin(&cfg, sr, media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        send(&tx, motion()).await;
+        settle().await;
+        advance_secs(30).await;
+        admin_wake(&admin_tx).await;
+        settle().await;
+        advance_secs(59).await;
+        assert!(!detached(&media).await);
+        advance_secs(2).await;
+        assert!(detached(&media).await);
 
         token.cancel();
         handle.await.unwrap();
