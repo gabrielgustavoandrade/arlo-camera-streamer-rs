@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `GET` / `POST /admin/mode`: read and switch the Arlo mode (`armAway`,
+  `armHome`, `standby`) of the cameras' location (ADR 0012).
+- `cooldown.manual_live_secs` (default 300).
+
+### Changed
+- A session started by `wake` is held for `manual_live_secs` instead of
+  ending `debounce_secs` after the last wake.
+
 ## [0.3.0] - 2026-10-24
 
 The GPU encoder on Intel's free driver, an idle stream cheap enough to

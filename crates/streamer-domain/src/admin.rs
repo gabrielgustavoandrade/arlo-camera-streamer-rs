@@ -45,6 +45,49 @@ pub enum AdminError {
     RateLimited(String),
 }
 
+/// The three Arlo modes the admin API can switch to (the app's "Arm
+/// Away", "Arm Home" and "Standby").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmMode {
+    /// `armAway`.
+    ArmAway,
+    /// `armHome`.
+    ArmHome,
+    /// `standby`.
+    Standby,
+}
+
+impl ArmMode {
+    /// Every mode, in the order the app shows them.
+    pub const ALL: [Self; 3] = [Self::ArmAway, Self::ArmHome, Self::Standby];
+
+    /// The wire name, shared by the admin API and Arlo.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ArmAway => "armAway",
+            Self::ArmHome => "armHome",
+            Self::Standby => "standby",
+        }
+    }
+
+    /// Exactly one of the three wire names; anything else is `None`.
+    #[must_use]
+    pub fn from_wire(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == name)
+    }
+}
+
+/// The mode of the location the cameras are on, as `/admin/mode` returns it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModeState {
+    /// `armAway`, `armHome`, `standby`, another mode's own name, or
+    /// `None` when Arlo reported none.
+    pub mode: Option<String>,
+    /// Arlo's revision counter of the active mode, when reported.
+    pub revision: Option<u64>,
+}
+
 /// Snapshot of one camera's runtime state. JSON-serializable for the
 /// `/admin/state` and `/admin/cameras/{id}` endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

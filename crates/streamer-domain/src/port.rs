@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 
-use crate::admin::{AdminError, CameraSnapshot, SystemSnapshot};
+use crate::admin::{AdminError, ArmMode, CameraSnapshot, ModeState, SystemSnapshot};
 use crate::camera::CameraId;
 use crate::error::DomainError;
 use crate::event::{CameraEvent, ConnectionStatus};
@@ -294,6 +294,29 @@ pub trait MetricsRecorder: Send + Sync {
     /// The event router dropped a bus event for `camera`: its mailbox was
     /// full (the orchestrator busy, e.g. inside a negotiation).
     fn record_dropped_event(&self, camera: &CameraId);
+}
+
+/// Reads and switches the Arlo mode of the cameras' location. Behind
+/// `/admin/mode`; implemented by the Arlo adapter on the daemon's one
+/// logged-in session.
+#[async_trait]
+pub trait ModeControl: Send + Sync {
+    /// The active mode.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError::Unavailable`] when Arlo cannot be asked.
+    async fn mode(&self) -> Result<ModeState, AdminError>;
+
+    /// Switch the location to `mode` and return the resulting state. One
+    /// change runs at a time.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError::RateLimited`] while another change is in flight or
+    /// just after one; [`AdminError::Unavailable`] when Arlo cannot be
+    /// reached; [`AdminError::Internal`] when Arlo does not know the mode.
+    async fn set_mode(&self, mode: ArmMode) -> Result<ModeState, AdminError>;
 }
 
 /// Inbound application-layer port for the admin HTTP surface.

@@ -200,6 +200,7 @@ budget and probe 0 to 86400 s).
 | `cameras.codec_hint`                | `h264`/`h265`  | (auto)               | Skip first-stream codec detection.                       |
 | `cameras.cooldown.debounce_secs`    | u64            | `60`                 | Hold-live debounce after last motion; also how long motion is held off after a session cut by the cap or lost within 15 s of its start. |
 | `cameras.cooldown.max_continuous_live` | u64         | `300`                | Hard cap on continuous live (battery protection): the camera then stays idle for `debounce_secs` even under motion. Also caps a relayed app view when probing is off. |
+| `cameras.cooldown.manual_live_secs` | u64 (1..=86400) | `300`             | How long a session started by `wake` is held, from the attach, whatever the motion debounce says; never past `max_continuous_live`. `idle`, the daily budget and a lost source end it earlier. |
 | `cameras.cooldown.user_view_probe_secs` | u64        | `60`                 | How often a relayed app view is released for a few seconds to learn whether the app still views (our session keeps the camera streaming). `0` = never, cap only. |
 | `cameras.cooldown.daily_live_budget` | u64           | `0`                  | `0` = unlimited; otherwise total live secs/day.          |
 | `cameras.cooldown.budget_reset`     | `HH:MM`        | `00:00`              | Local-clock reset.                                       |
@@ -518,6 +519,8 @@ Stream URL pattern: `rtsp://<host>:<rtsp.bind>/<cameras.stream_name>`.
 | `GET /admin/cameras/{id}/thumbnail.jpg` (port 9091) | Bearer | The JPEG the camera's idle frame shows (`no-store`); `404` before Arlo provided one. Read from the daemon's copy: reaches neither Arlo nor the camera. |
 | `POST /admin/cameras/{id}/wake` (port 9091) | Bearer | Inject a synthetic motion event; `429` within 30 s of the previous session's end (or failed attempt). Each activation also costs 15 s of the daily budget, and needs 30 s of it left. |
 | `POST /admin/cameras/{id}/idle` (port 9091) | Bearer | Force the camera back to `Idle`. |
+| `GET /admin/mode` (port 9091) | Bearer | `{"mode":"armAway"\|"armHome"\|"standby"\|"<other>"\|null,"revision":N\|null}` of the cameras' location (ADR 0012). |
+| `POST /admin/mode` (port 9091) | Bearer | Body `{"mode":"armAway"\|"armHome"\|"standby"}`; answers the new state. `400` for anything else, `429` while a change is in flight or within 5 s of one, `503` when Arlo cannot be reached. |
 
 ```bash
 curl -H "Authorization: Bearer $STREAMER_ADMIN_TOKEN" \

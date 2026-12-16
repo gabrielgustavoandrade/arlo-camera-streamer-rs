@@ -56,13 +56,14 @@ use streamer_domain::config::{StreamerConfig, VideoEncoder};
 use streamer_domain::error::DomainError;
 use streamer_domain::event::ConnectionStatus;
 use streamer_domain::port::{
-    AdminControl, ArloEventSource, ArloThumbnailSource, MetricsRecorder, UserViewSource,
-    WebrtcSignaler,
+    AdminControl, ArloEventSource, ArloThumbnailSource, MetricsRecorder, ModeControl,
+    UserViewSource, WebrtcSignaler,
 };
 use streamer_infra_arlo::login_backoff::delay_after;
 use streamer_infra_arlo::{
-    ArloClient, ArloEventSourceAdapter, ArloThumbnailSourceAdapter, ArloUserViewSourceAdapter,
-    ArloWebrtcSignalerAdapter, DeviceRegistry, LoginBackoff, SnapshotUrlCache, boot::boot,
+    ArloClient, ArloEventSourceAdapter, ArloModeAdapter, ArloThumbnailSourceAdapter,
+    ArloUserViewSourceAdapter, ArloWebrtcSignalerAdapter, DeviceRegistry, LoginBackoff,
+    SnapshotUrlCache, boot::boot,
 };
 use streamer_infra_media::encoder::{EncoderBackend, EncoderPlan, VideoEncoding};
 use streamer_infra_media::{GstMediaMultiplexer, GstPipelineRegistry, RtspServer};
@@ -401,6 +402,7 @@ async fn run(config: StreamerConfig, mut signals: ShutdownSignals) -> Result<()>
         signaler,
         thumbnails,
         user_views,
+        modes,
     } = arlo_adapters(&config, arlo_client)?;
 
     // -- Media adapter --
@@ -451,8 +453,9 @@ async fn run(config: StreamerConfig, mut signals: ShutdownSignals) -> Result<()>
 
     // -- Admin HTTP --
     let admin_addr = admin_listener.local_addr().ok();
-    let admin_server =
-        AdminServer::new(admin_actor, admin_token).context("failed to construct admin server")?;
+    let admin_server = AdminServer::new(admin_actor, admin_token)
+        .context("failed to construct admin server")?
+        .with_mode_control(modes);
     let admin_shutdown = shutdown.clone();
     let admin_task = tokio::spawn(async move {
         if let Err(e) = admin_server.serve(admin_listener, admin_shutdown).await {
@@ -635,6 +638,7 @@ struct ArloAdapters {
     signaler: Arc<dyn WebrtcSignaler>,
     thumbnails: Arc<dyn ArloThumbnailSource>,
     user_views: Arc<dyn UserViewSource>,
+    modes: Arc<dyn ModeControl>,
 }
 
 /// Boot the Arlo client and build the four adapters on it.
@@ -770,6 +774,16 @@ fn arlo_adapters(config: &StreamerConfig, arlo_client: Arc<ArloClient>) -> Resul
     ));
     // The user's live view in the Arlo app, relayed from its watch-along
     // stream (ADR 0007).
+    // The account's arm / standby mode, behind `/admin/mode`.
+    let modes: Arc<dyn ModeControl> = Arc::new(ArloModeAdapter::new(
+        arlo_client.clone(),
+        device_registry.clone(),
+        config
+            .cameras
+            .iter()
+            .map(|camera| camera.arlo_device_id.clone())
+            .collect(),
+    ));
     let user_views: Arc<dyn UserViewSource> = Arc::new(ArloUserViewSourceAdapter::new(
         arlo_client,
         device_registry.clone(),
@@ -781,6 +795,7 @@ fn arlo_adapters(config: &StreamerConfig, arlo_client: Arc<ArloClient>) -> Resul
         signaler,
         thumbnails,
         user_views,
+        modes,
     })
 }
 

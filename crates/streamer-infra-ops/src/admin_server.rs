@@ -34,15 +34,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::{ConnectInfo, MatchedPath, Path, Request, State};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use secrecy::{ExposeSecret, SecretString};
-use streamer_domain::admin::AdminError;
+use streamer_domain::admin::{AdminError, ArmMode};
 use streamer_domain::camera::CameraId;
-use streamer_domain::port::AdminControl;
+use streamer_domain::port::{AdminControl, ModeControl};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -77,6 +78,8 @@ struct PeerRejections {
 #[derive(Clone)]
 struct AppState {
     admin: Arc<dyn AdminControl>,
+    /// `None` leaves `/admin/mode` answering 503.
+    modes: Option<Arc<dyn ModeControl>>,
     /// Bearer token expected on every request. Kept as a secret (zeroed
     /// on drop, never printed) and exposed only for the comparison.
     token: Arc<SecretString>,
@@ -159,10 +162,18 @@ impl AdminServer {
         Ok(Self {
             state: AppState {
                 admin,
+                modes: None,
                 token: Arc::new(token),
                 rejections: Arc::default(),
             },
         })
+    }
+
+    /// Serve `/admin/mode` from `modes`.
+    #[must_use]
+    pub fn with_mode_control(mut self, modes: Arc<dyn ModeControl>) -> Self {
+        self.state.modes = Some(modes);
+        self
     }
 
     /// Build the axum router: every route behind `require_bearer`.
@@ -174,6 +185,12 @@ impl AdminServer {
             .route("/admin/cameras/{id}/thumbnail.jpg", get(handle_thumbnail))
             .route("/admin/cameras/{id}/wake", post(handle_wake))
             .route("/admin/cameras/{id}/idle", post(handle_idle))
+            .route(
+                "/admin/mode",
+                get(handle_get_mode)
+                    .post(handle_set_mode)
+                    .layer(DefaultBodyLimit::max(MODE_BODY_LIMIT)),
+            )
             .route_layer(middleware::from_fn_with_state(
                 self.state.clone(),
                 require_bearer,
@@ -358,6 +375,55 @@ fn json_response<T: serde::Serialize>(value: &T) -> Response {
     }
 }
 
+/// Longest `POST /admin/mode` body read.
+const MODE_BODY_LIMIT: usize = 256;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetModeBody {
+    mode: String,
+}
+
+fn modes_missing() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable: mode control is not configured",
+    )
+        .into_response()
+}
+
+async fn handle_get_mode(State(state): State<AppState>) -> Response {
+    debug!("GET /admin/mode");
+    let Some(modes) = state.modes else {
+        return modes_missing();
+    };
+    match modes.mode().await {
+        Ok(s) => json_response(&s),
+        Err(e) => admin_error_to_response(e),
+    }
+}
+
+async fn handle_set_mode(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(mode) = serde_json::from_slice::<SetModeBody>(&body)
+        .ok()
+        .and_then(|b| ArmMode::from_wire(&b.mode))
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "expected {\"mode\": \"armAway\" | \"armHome\" | \"standby\"}",
+        )
+            .into_response();
+    };
+    info!(mode = mode.as_str(), "POST /admin/mode");
+    let Some(modes) = state.modes else {
+        return modes_missing();
+    };
+    match modes.set_mode(mode).await {
+        Ok(s) => json_response(&s),
+        Err(e) => admin_error_to_response(e),
+    }
+}
+
 async fn handle_state(State(state): State<AppState>) -> Response {
     debug!("GET /admin/state");
     match state.admin.snapshot().await {
@@ -432,7 +498,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::to_bytes;
     use axum::http::Request;
-    use streamer_domain::admin::{CameraSnapshot, SystemSnapshot};
+    use streamer_domain::admin::{CameraSnapshot, ModeState, SystemSnapshot};
     use streamer_domain::camera::StreamName;
     use tokio::sync::Mutex;
     use tower::ServiceExt;
@@ -512,6 +578,148 @@ mod tests {
         let admin = StubAdmin::arc();
         let srv = AdminServer::new(admin.clone(), SecretString::from(TOKEN)).unwrap();
         (srv, admin)
+    }
+
+    /// Programmable mode port.
+    #[derive(Default)]
+    struct StubModes {
+        set_calls: Mutex<Vec<ArmMode>>,
+        error: Mutex<Option<AdminError>>,
+    }
+
+    #[async_trait]
+    impl ModeControl for StubModes {
+        async fn mode(&self) -> Result<ModeState, AdminError> {
+            if let Some(e) = self.error.lock().await.take() {
+                return Err(e);
+            }
+            Ok(ModeState {
+                mode: Some("armAway".to_string()),
+                revision: Some(12),
+            })
+        }
+        async fn set_mode(&self, mode: ArmMode) -> Result<ModeState, AdminError> {
+            if let Some(e) = self.error.lock().await.take() {
+                return Err(e);
+            }
+            self.set_calls.lock().await.push(mode);
+            Ok(ModeState {
+                mode: Some(mode.as_str().to_string()),
+                revision: Some(13),
+            })
+        }
+    }
+
+    async fn mode_request(
+        server: &AdminServer,
+        method: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, String) {
+        let mut request = Request::builder().method(method).uri("/admin/mode");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = server
+            .router()
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn mode_server() -> (AdminServer, Arc<StubModes>) {
+        let modes = Arc::new(StubModes::default());
+        let (server, _) = make_server();
+        (server.with_mode_control(modes.clone()), modes)
+    }
+
+    #[tokio::test]
+    async fn mode_is_read_and_switched() {
+        let (server, modes) = mode_server();
+        assert_eq!(
+            mode_request(&server, "GET", Some(TOKEN), "").await,
+            (
+                StatusCode::OK,
+                r#"{"mode":"armAway","revision":12}"#.to_string()
+            )
+        );
+        for mode in ArmMode::ALL {
+            let body = format!(r#"{{"mode":"{}"}}"#, mode.as_str());
+            let (status, reply) = mode_request(&server, "POST", Some(TOKEN), &body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(reply.contains(mode.as_str()), "{reply}");
+        }
+        assert_eq!(*modes.set_calls.lock().await, ArmMode::ALL.to_vec());
+    }
+
+    #[tokio::test]
+    async fn anything_but_the_three_modes_is_refused() {
+        let (server, modes) = mode_server();
+        for body in [
+            "",
+            "{}",
+            "armAway",
+            r#"{"mode":"armaway"}"#,
+            r#"{"mode":"disarmed"}"#,
+            r#"{"mode":1}"#,
+            r#"{"mode":"standby","extra":1}"#,
+        ] {
+            let (status, _) = mode_request(&server, "POST", Some(TOKEN), body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let long = format!(r#"{{"mode":"{}"}}"#, "a".repeat(1000));
+        let (status, _) = mode_request(&server, "POST", Some(TOKEN), &long).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(modes.set_calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mode_needs_the_token() {
+        let (server, modes) = mode_server();
+        for (method, token) in [("GET", None), ("POST", Some("wrong-token-of-enough-bytes"))] {
+            let (status, _) = mode_request(&server, method, token, r#"{"mode":"standby"}"#).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        assert!(modes.set_calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mode_errors_map_like_the_other_admin_routes() {
+        let (server, modes) = mode_server();
+        for (error, status) in [
+            (
+                AdminError::Unavailable("arlo".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                AdminError::RateLimited("retry in 5 s".into()),
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                AdminError::Internal("secret detail".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            *modes.error.lock().await = Some(error);
+            let (got, reply) =
+                mode_request(&server, "POST", Some(TOKEN), r#"{"mode":"standby"}"#).await;
+            assert_eq!(got, status);
+            assert!(!reply.contains("secret detail"), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_without_a_control_is_unavailable() {
+        let (server, _) = make_server();
+        let (status, _) = mode_request(&server, "GET", Some(TOKEN), "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
