@@ -34,6 +34,8 @@ const ACTIVE_MODE_PATH: &str = "/hmsweb/automation/v3/activeMode";
 const CUSTOM: &str = "custom";
 /// Bound of one read or one change, all its Arlo requests included.
 const ARLO_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bound of the read after a change (the change itself already succeeded).
+const READ_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// A change is refused this soon after the previous one.
 const MIN_CHANGE_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a read is answered from memory.
@@ -365,7 +367,7 @@ impl ModeControl for ArloModeAdapter {
 
         // Arlo accepted the change. Read it back for the new revision; an
         // answer that still shows the old mode is only lag.
-        let revision = match tokio::time::timeout(ARLO_TIMEOUT, self.read()).await {
+        let revision = match tokio::time::timeout(READ_BACK_TIMEOUT, self.read()).await {
             Ok(Ok(state)) if state.mode.as_deref() == Some(mode.as_str()) => state.revision,
             _ => None,
         };
