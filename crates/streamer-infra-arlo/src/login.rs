@@ -114,7 +114,13 @@ async fn log_in_steps(
         return Err(ArloError::AuthError("no Arlo credentials".to_string()));
     };
     let password = password.expose_secret();
-    if lost.load(Ordering::Acquire) {
+    // Only a token Arlo says is dead: an earlier login can have failed after
+    // the new token was issued, and a logout with one that works is a real
+    // one, with unknown effects on the pairing.
+    if lost.load(Ordering::Acquire)
+        && client.is_authenticated()
+        && matches!(still_valid(client).await, Ok(false))
+    {
         drop_token(client).await;
     }
     let login = match client.login(email, password).await {

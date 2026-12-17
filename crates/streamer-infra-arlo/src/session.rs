@@ -671,6 +671,28 @@ mod tests {
         assert_eq!(cloud.logins(), logins + 1);
     }
 
+    /// A login can fail after Arlo issued the new token. Arlo would accept
+    /// a logout with it, and nobody knows what that does to the pairing.
+    #[tokio::test]
+    async fn a_token_that_still_works_is_never_logged_out() {
+        let (cloud, dir) = (FakeCloud::start().await, StateDir::new());
+        let session = restarted(&cloud, &config_in(&dir)).await;
+        let device = camera(&session).await;
+        let codes = cloud.codes_sent();
+        cloud.expire();
+        cloud.set_checks_down(true);
+        assert!(session.sip_info(&device).await.is_err());
+        assert!(session.inner.lost.load(Ordering::SeqCst));
+
+        cloud.set_checks_down(false);
+        session.inner.backoff.clear().await;
+        session.inner.pace.lock().await.not_before = None;
+        session.sip_info(&device).await.expect("served");
+
+        assert_eq!(cloud.live_logouts(), 0);
+        assert_eq!(cloud.codes_sent(), codes, "no e-mail");
+    }
+
     /// The original error is what makes the container restart the daemon.
     #[tokio::test]
     async fn a_failed_login_returns_arlos_refusal_and_is_not_repeated_at_once() {

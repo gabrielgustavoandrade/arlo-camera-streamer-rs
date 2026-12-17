@@ -60,8 +60,11 @@ an inference from this, not proven.
 - arlo-rs writes cookies to disk only in login steps: one that Arlo sets
   in between is kept in memory and stored at the next login.
 - Before an on-demand login the dead token is dropped with arlo-rs's
-  `logout`, its only public way. Arlo refuses that request, since the
-  token is dead.
+  `logout`, its only public way. That sends `DELETE .../smart/devices/logout`
+  with our device id, so it is done only once `session/v3` has said the
+  token is dead, and Arlo should refuse it. One exception: if Arlo refuses
+  a scheduled login with a 401 because a token came with the password, the
+  token is logged out although it may still work.
 - Tested against a local fake only, not yet against Arlo.
 
 ## Alternatives considered

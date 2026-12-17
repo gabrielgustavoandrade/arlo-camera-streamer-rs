@@ -116,6 +116,10 @@ struct Account {
     codes_sent: usize,
     sip_refusals: usize,
     sip_answers: usize,
+    /// Answer `session/v3` with an outage.
+    checks_down: bool,
+    /// Logouts accepted, that is, sent with the token in force.
+    live_logouts: usize,
 }
 
 impl Account {
@@ -194,6 +198,15 @@ impl FakeCloud {
 
     pub(crate) fn set_login_delay(&self, delay: Duration) {
         lock(&self.account).login_delay = delay;
+    }
+
+    pub(crate) fn set_checks_down(&self, down: bool) {
+        lock(&self.account).checks_down = down;
+    }
+
+    /// Logouts that ended a working session.
+    pub(crate) fn live_logouts(&self) -> usize {
+        lock(&self.account).live_logouts
     }
 
     /// Passwords accepted or refused so far.
@@ -286,7 +299,17 @@ fn respond(account: &mut Account, path: &str, headers: &HeaderMap, body: &[u8]) 
         }
         return expired();
     }
+    // What a real logout does to the pairing is unknown: assume the worst.
+    if path.contains("logout") {
+        account.live_logouts += 1;
+        account.token = None;
+        account.trusted = None;
+        return ok(&json!({}));
+    }
     if path.contains("session/v3") {
+        if account.checks_down {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "down").into_response();
+        }
         return ok(&json!({
             "userId": "USER1", "token": token, "validFor": account.valid_for,
             "mqttUrl": "wss://mqtt-cluster-z1-1.arloxcld.com:8084"
