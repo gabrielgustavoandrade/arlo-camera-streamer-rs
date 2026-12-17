@@ -524,6 +524,22 @@ impl CameraOrchestrator {
                     debug!("admin force-idle reply dropped");
                 }
                 let signal = match self.state {
+                    // Idle ends what a viewer asked for, never the recording
+                    // of current motion: only the manual hold is dropped, and
+                    // the normal cooldown ends the session. (A relayed user
+                    // view is not recorded by us and ends as before.)
+                    CameraState::Live
+                        if self.session_source == Some(LiveSource::Motion)
+                            && self.motion_active() =>
+                    {
+                        info!("admin idle: motion is active; dropping only the manual hold");
+                        self.manual_until = None;
+                        None
+                    }
+                    CameraState::Activating if self.manual_requested && self.motion_active() => {
+                        self.manual_requested = false;
+                        None
+                    }
                     CameraState::Live => Some(StateTransition::CooldownExpired),
                     CameraState::Activating => Some(StateTransition::ActivationAborted),
                     _ => None,
@@ -3626,6 +3642,60 @@ mod tests {
         assert!(!detached(&media).await, "live 50 s after the pulse");
         advance_secs(11).await;
         assert!(detached(&media).await, "ends at the cooldown");
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    async fn admin_idle(admin_tx: &tokio::sync::mpsc::Sender<crate::admin::AdminCommand>) {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        admin_tx
+            .send(crate::admin::AdminCommand::ForceIdle { reply })
+            .await
+            .unwrap();
+        rx.await.unwrap();
+        settle().await;
+    }
+
+    /// "Parar" drops the manual hold but not the recording of motion.
+    #[tokio::test(start_paused = true)]
+    async fn admin_idle_leaves_active_motion_to_its_cooldown() {
+        let cfg = manual_cfg(300, 300);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, tx, admin_tx, token) = build_with_admin(&cfg, sr, media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        admin_wake(&admin_tx).await;
+        settle().await;
+        advance_secs(10).await;
+        send(&tx, motion()).await;
+        admin_idle(&admin_tx).await;
+        assert!(!detached(&media).await, "motion is being recorded");
+        advance_secs(61).await;
+        assert!(detached(&media).await, "ends at the cooldown, not at 300 s");
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    /// Once motion is over, idle ends the session that keep-alives hold.
+    #[tokio::test(start_paused = true)]
+    async fn admin_idle_ends_a_session_whose_motion_is_over() {
+        let cfg = manual_cfg(300, 300);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, tx, admin_tx, token) = build_with_admin(&cfg, sr, media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        send(&tx, motion()).await;
+        advance_secs(40).await;
+        admin_wake(&admin_tx).await;
+        settle().await;
+        advance_secs(30).await;
+        assert!(!detached(&media).await);
+        admin_idle(&admin_tx).await;
+        assert!(detached(&media).await);
 
         token.cancel();
         handle.await.unwrap();

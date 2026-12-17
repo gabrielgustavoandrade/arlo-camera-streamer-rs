@@ -518,7 +518,7 @@ Stream URL pattern: `rtsp://<host>:<rtsp.bind>/<cameras.stream_name>`.
 | `GET /admin/cameras/{id}` (port 9091) | Bearer   | Per-camera snapshot.                   |
 | `GET /admin/cameras/{id}/thumbnail.jpg` (port 9091) | Bearer | The JPEG the camera's idle frame shows (`no-store`); `404` before Arlo provided one. Read from the daemon's copy: reaches neither Arlo nor the camera. |
 | `POST /admin/cameras/{id}/wake` (port 9091) | Bearer | Inject a synthetic motion event; `429` within 30 s of the previous session's end (or failed attempt). Each activation also costs 15 s of the daily budget, and needs 30 s of it left. |
-| `POST /admin/cameras/{id}/idle` (port 9091) | Bearer | Force the camera back to `Idle`. |
+| `POST /admin/cameras/{id}/idle` (port 9091) | Bearer | Force the camera back to `Idle`. A session with current motion is not cut: only a manual hold is dropped. |
 | `GET /admin/mode` (port 9091) | Bearer | `{"mode":"armAway"\|"armHome"\|"standby"\|"<other>"\|null,"revision":N\|null}` of the cameras' location (ADR 0012). |
 | `POST /admin/mode` (port 9091) | Bearer | Body `{"mode":"armAway"\|"armHome"\|"standby"}`; answers the new state. `400` for anything else, `429` while a change is in flight or within 5 s of one, `503` when Arlo cannot be reached. |
 
