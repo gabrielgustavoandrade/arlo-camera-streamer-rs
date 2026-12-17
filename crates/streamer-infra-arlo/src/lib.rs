@@ -26,7 +26,10 @@ pub mod discovery;
 pub mod error;
 pub mod event_mapper;
 pub mod events;
+#[cfg(test)]
+mod fake_cloud;
 pub mod ice;
+mod identity;
 pub mod login_backoff;
 pub mod modes;
 pub mod snapshot_cache;

@@ -45,6 +45,7 @@ use streamer_domain::config::{ArloConfig, EmailMfaConfig, MfaConfig};
 use streamer_domain::error::DomainError;
 
 use crate::error::arlo_to_domain;
+use crate::identity;
 
 /// Resolved secrets pulled from env vars during boot. Held only for
 /// the duration of the auth handshake; never persisted by this crate.
@@ -66,13 +67,16 @@ struct ResolvedSecrets {
 pub async fn boot(config: &ArloConfig) -> Result<Arc<ArloClient>, DomainError> {
     let session_cache_path = utf8_path(&config.session_cache_path)?;
     ensure_cache_dir(&config.session_cache_path).await?;
+    let identity = identity::load_or_create(config).await?;
 
     let mut client = ArloClient::builder()
         .headless(true)
+        .user_agent(identity.user_agent.clone())
         .session_cache(session_cache_path.clone())
         .build()
         .await
         .map_err(arlo_to_domain)?;
+    identity::record_device_id(config, identity, client.device_id()).await?;
 
     if client.is_authenticated() {
         info!("arlo-rs session restored from cache");

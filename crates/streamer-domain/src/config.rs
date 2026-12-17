@@ -957,7 +957,7 @@ mod tests {
             arlo.identity_file(),
             PathBuf::from("/var/lib/arlo-streamer/identity.json")
         );
-        assert_eq!(arlo.session_refresh(), Some(Duration::from_secs(90 * 60)));
+        assert_eq!(arlo.session_refresh(), Some(Duration::from_mins(90)));
     }
 
     #[test]
