@@ -2899,17 +2899,20 @@ version = "0.3.0"
 dependencies = [
  "arlo-rs",
  "async-trait",
+ "axum",
  "bytes",
  "futures",
  "reqwest",
  "rstest",
  "serde",
  "serde_json",
+ "stealthscraper-rs",
  "streamer-domain",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

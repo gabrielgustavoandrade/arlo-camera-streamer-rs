@@ -1,28 +1,28 @@
-//! Boot the [`ArloClient`] from a domain [`ArloConfig`] and return a
-//! shared, authenticated handle.
+//! Boot the [`ArloClient`] from a domain [`ArloConfig`] and return the
+//! shared, authenticated [`ArloSession`].
 //!
 //! Boot sequence:
 //!
-//! 1. **Build** the client via [`ArloClient::builder`], pointing at
+//! 1. **Load the browser identity** (User-Agent and device id), created
+//!    once and kept for ever: Arlo skips the one-time code only for the
+//!    browser it paired (ADR 0013).
+//! 2. **Build** the client via [`ArloClient::builder`], pointing at
 //!    the configured `session_cache_path`. arlo-rs auto-loads any
 //!    existing token snapshot on disk. The cache's parent directory is
 //!    created first (owner-only): arlo-rs writes the file with a
 //!    temp-file + rename inside that directory and never creates it,
 //!    so a missing directory silently costs an OTP on every restart.
-//! 2. **Resolve secrets** from the env vars named in
+//! 3. **Resolve secrets** from the env vars named in
 //!    `ArloConfig::password_env` and `EmailMfaConfig::password_env`.
 //!    Missing env vars are surfaced as [`DomainError::InvalidConfig`].
-//! 3. **Authenticate** if [`ArloClient::is_authenticated`] is `false`
+//! 4. **Authenticate** if [`ArloClient::is_authenticated`] is `false`
 //!    (cold start or expired session) using the configured MFA
 //!    strategy: `MfaConfig::Push` (poll for mobile-app approval),
 //!    `MfaConfig::Email` with IMAP (headless inbox polling), or a
 //!    stdin OTP prompt (`MfaConfig::Email` without IMAP, or
 //!    `MfaConfig::Sms`).
-//! 4. Wrap the authenticated client in [`std::sync::Arc`] and return.
-//!
-//! After this returns, the `Arc<ArloClient>` is shared by the three
-//! port adapters; only `&self` methods are called from there on, so no
-//! `Mutex` / `RwLock` is required.
+//! 5. Hand the client to an [`ArloSession`], which the port adapters
+//!    share and which logs in again when Arlo ends the session.
 //!
 //! [`EmailMfaConfig`]: streamer_domain::config::EmailMfaConfig
 //! [`MfaConfig`]: streamer_domain::config::MfaConfig
@@ -30,10 +30,12 @@
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use arlo_rs::client::ArloClient;
+use arlo_rs::client::mfa::ImapMfaHandler;
+use arlo_rs::client::{ArloClient, ArloEndpoints};
 use arlo_rs::config as rs_config;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 /// Owner-only mode for the directory holding the session token.
@@ -46,16 +48,45 @@ use streamer_domain::error::DomainError;
 
 use crate::error::arlo_to_domain;
 use crate::identity;
+use crate::login::OtpReader;
+use crate::session::ArloSession;
 
-/// Resolved secrets pulled from env vars during boot. Held only for
+/// Resolved secrets pulled from env vars for one login. Held only for
 /// the duration of the auth handshake; never persisted by this crate.
-struct ResolvedSecrets {
-    arlo_password: SecretString,
+pub(crate) struct ResolvedSecrets {
+    pub arlo_password: SecretString,
     /// `Some` when MFA is `Email` and IMAP fields are configured.
-    imap_password: Option<SecretString>,
+    pub imap_password: Option<SecretString>,
 }
 
-/// Boot an authenticated [`ArloClient`] from a domain [`ArloConfig`].
+/// What a login needs besides the configuration; the tests replace it.
+pub(crate) struct LoginSetup {
+    /// Arlo's hosts.
+    pub endpoints: ArloEndpoints,
+    /// Reads the secrets, anew for each login.
+    pub secrets: fn(&ArloConfig) -> Result<ResolvedSecrets, DomainError>,
+    /// Where a login gets a one-time code when nobody is there to type
+    /// it. `None`: nowhere.
+    pub otp: fn(&rs_config::ArloConfig) -> Option<OtpReader>,
+}
+
+impl LoginSetup {
+    fn production() -> Self {
+        Self {
+            endpoints: ArloEndpoints::default(),
+            secrets: resolve_secrets,
+            otp: mailbox,
+        }
+    }
+}
+
+/// The mailbox of `[arlo.mfa]`, when there is one.
+fn mailbox(config: &rs_config::ArloConfig) -> Option<OtpReader> {
+    let imap = config.mfa.as_ref()?.imap.clone()?;
+    Some(OtpReader::Mailbox(ImapMfaHandler::new(imap)))
+}
+
+/// Boot an authenticated [`ArloSession`] from a domain [`ArloConfig`].
 ///
 /// # Errors
 ///
@@ -64,7 +95,14 @@ struct ResolvedSecrets {
 /// - [`DomainError::AdapterTransport`] when the arlo-rs build /
 ///   authentication call fails (network, credentials rejected,
 ///   IMAP unreachable).
-pub async fn boot(config: &ArloConfig) -> Result<Arc<ArloClient>, DomainError> {
+pub async fn boot(config: &ArloConfig) -> Result<Arc<ArloSession>, DomainError> {
+    boot_with(config, LoginSetup::production()).await
+}
+
+pub(crate) async fn boot_with(
+    config: &ArloConfig,
+    setup: LoginSetup,
+) -> Result<Arc<ArloSession>, DomainError> {
     let session_cache_path = utf8_path(&config.session_cache_path)?;
     ensure_cache_dir(&config.session_cache_path).await?;
     let identity = identity::load_or_create(config).await?;
@@ -72,49 +110,67 @@ pub async fn boot(config: &ArloConfig) -> Result<Arc<ArloClient>, DomainError> {
     let mut client = ArloClient::builder()
         .headless(true)
         .user_agent(identity.user_agent.clone())
+        .endpoints(setup.endpoints.clone())
         .session_cache(session_cache_path.clone())
         .build()
         .await
         .map_err(arlo_to_domain)?;
     identity::record_device_id(config, identity, client.device_id()).await?;
 
-    if client.is_authenticated() {
+    let restored = client.is_authenticated();
+    let issued = if restored {
         info!("arlo-rs session restored from cache");
-        return Ok(Arc::new(client));
-    }
+        written_at(&config.session_cache_path).await
+    } else {
+        warn!("no valid cached session — running MFA cold-start");
+        let secrets = (setup.secrets)(config)?;
+        let rs_config = build_arlo_rs_config(config, secrets, session_cache_path);
+        authenticate(&mut client, config, &rs_config, &setup).await?;
+        info!("arlo-rs authentication complete");
+        Instant::now()
+    };
+    let session = ArloSession::new(client, config.clone(), setup, issued, !restored).await;
+    Ok(Arc::new(session))
+}
 
-    warn!("no valid cached session — running MFA cold-start");
-    let secrets = resolve_secrets(config)?;
-    let rs_config = build_arlo_rs_config(config, secrets, session_cache_path);
-
-    match &config.mfa {
-        MfaConfig::Push(push) => {
-            client
-                .authenticate_with_push(
-                    &rs_config,
-                    Duration::from_secs(push.poll_interval_secs),
-                    Duration::from_secs(push.timeout_secs),
-                )
-                .await
-                .map_err(arlo_to_domain)?;
-        }
-        MfaConfig::Email(email) if email_uses_imap(email) => {
-            client
-                .authenticate_with_imap(&rs_config)
-                .await
-                .map_err(arlo_to_domain)?;
-        }
+/// The first login, through arlo-rs's own flow with the configured second
+/// factor.
+async fn authenticate(
+    client: &mut ArloClient,
+    config: &ArloConfig,
+    rs_config: &rs_config::ArloConfig,
+    setup: &LoginSetup,
+) -> Result<(), DomainError> {
+    if let MfaConfig::Push(push) = &config.mfa {
+        client
+            .authenticate_with_push(
+                rs_config,
+                Duration::from_secs(push.poll_interval_secs),
+                Duration::from_secs(push.timeout_secs),
+            )
+            .await
+    } else if let Some(otp) = (setup.otp)(rs_config) {
+        client.authenticate_with_handler(rs_config, otp).await
+    } else {
         // Email-without-IMAP and SMS both resolve the OTP interactively.
-        MfaConfig::Email(_) | MfaConfig::Sms(_) => {
-            client
-                .authenticate_with_handler(&rs_config, arlo_rs::client::mfa::StdinMfaHandler)
-                .await
-                .map_err(arlo_to_domain)?;
-        }
+        client
+            .authenticate_with_handler(rs_config, arlo_rs::client::mfa::StdinMfaHandler)
+            .await
     }
+    .map(|_| ())
+    .map_err(arlo_to_domain)
+}
 
-    info!("arlo-rs authentication complete");
-    Ok(Arc::new(client))
+/// When the session cache was written, which is when Arlo issued the token
+/// in it. Now, when that cannot be told.
+async fn written_at(path: &Path) -> Instant {
+    let now = Instant::now();
+    let age = tokio::fs::metadata(path)
+        .await
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok());
+    age.and_then(|age| now.checked_sub(age)).unwrap_or(now)
 }
 
 /// Create the session cache's parent directory when it is missing, with
@@ -207,7 +263,7 @@ async fn ensure_writable(dir: &Path) -> Result<(), DomainError> {
     })
 }
 
-fn utf8_path(p: &Path) -> Result<String, DomainError> {
+pub(crate) fn utf8_path(p: &Path) -> Result<String, DomainError> {
     p.to_str().map(String::from).ok_or_else(|| {
         DomainError::InvalidConfig(format!("path is not valid UTF-8: {}", p.display()))
     })
@@ -253,7 +309,7 @@ fn email_uses_imap(email: &EmailMfaConfig) -> bool {
 /// Pure (no I/O) assembly of an `arlo_rs::config::ArloConfig` from
 /// the domain config + already-resolved secrets + the UTF-8'd
 /// session-cache path. Split out from [`boot`] so it's easy to test.
-fn build_arlo_rs_config(
+pub(crate) fn build_arlo_rs_config(
     cfg: &ArloConfig,
     secrets: ResolvedSecrets,
     session_cache_path: String,
@@ -301,6 +357,7 @@ fn build_arlo_rs_config(
         mfa: Some(mfa),
         client: Some(rs_config::ClientConfig {
             debug_mode: Some(false),
+            // Set on the builder, where it counts (see `boot_with`).
             user_agent: None,
             session_cache_path: Some(session_cache_path),
             headless: Some(true),

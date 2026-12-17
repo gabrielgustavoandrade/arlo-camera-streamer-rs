@@ -11,7 +11,6 @@
 
 use std::sync::Arc;
 
-use arlo_rs::client::ArloClient;
 use arlo_rs::client::devices::ios_app_user_agent;
 use async_trait::async_trait;
 use tracing::debug;
@@ -24,6 +23,7 @@ use streamer_domain::stream::WatchAlongUrl;
 use crate::arlo_api::ArloApi;
 use crate::device_registry::DeviceRegistry;
 use crate::error::arlo_to_domain;
+use crate::session::ArloSession;
 
 /// Adapter exposing the app's watch-along stream as the domain
 /// [`UserViewSource`] port.
@@ -39,7 +39,7 @@ impl ArloUserViewSourceAdapter {
     /// Construct from the shared authenticated client, the device
     /// registry and the app version to identify as.
     #[must_use]
-    pub fn new(client: Arc<ArloClient>, devices: Arc<DeviceRegistry>, app_version: &str) -> Self {
+    pub fn new(client: Arc<ArloSession>, devices: Arc<DeviceRegistry>, app_version: &str) -> Self {
         Self::with_api(client, devices, app_version)
     }
 

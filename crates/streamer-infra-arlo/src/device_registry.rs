@@ -26,7 +26,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use arlo_rs::client::ArloClient;
 use arlo_rs::models::api::Device;
 
 use streamer_domain::camera::CameraId;
@@ -34,6 +33,7 @@ use streamer_domain::error::DomainError;
 
 use crate::arlo_api::ArloApi;
 use crate::error::arlo_to_domain;
+use crate::session::ArloSession;
 
 /// Shared cache mapping a [`CameraId`] to its full arlo-rs [`Device`].
 pub struct DeviceRegistry {
@@ -46,10 +46,10 @@ pub struct DeviceRegistry {
 
 impl DeviceRegistry {
     /// Build a registry backed by a shared, authenticated
-    /// [`ArloClient`]. The cache starts empty and is populated on the
+    /// [`ArloSession`]. The cache starts empty and is populated on the
     /// first [`resolve`](Self::resolve).
     #[must_use]
-    pub fn new(client: Arc<ArloClient>) -> Self {
+    pub fn new(client: Arc<ArloSession>) -> Self {
         Self::with_api(client)
     }
 

@@ -1,7 +1,7 @@
 //! Account device discovery for the `list-devices` CLI.
 //!
 //! Lists the devices on the Arlo account through the authenticated
-//! client and keeps the ones the streamer can serve. Read-only: the
+//! session and keeps the ones the streamer can serve. Read-only: the
 //! device list is a cloud query that does not reach the cameras.
 //!
 //! The values are cloud input printed to a terminal and into a TOML
@@ -10,14 +10,15 @@
 //! models lose their control and invisible characters, so a device named
 //! with a newline cannot add lines to the configuration.
 
-use arlo_rs::client::ArloClient;
 use arlo_rs::models::api::Device;
 
 use streamer_domain::camera::{CameraId, DiscoveredDevice};
 use streamer_domain::error::{DomainError, sanitize_reason};
 use tracing::warn;
 
+use crate::arlo_api::ArloApi;
 use crate::error::arlo_to_domain;
+use crate::session::ArloSession;
 
 /// Arlo device classes that carry a camera the streamer can serve.
 /// Base stations, bridges and chimes are left out.
@@ -29,8 +30,8 @@ const STREAMABLE_KINDS: [&str; 3] = ["camera", "doorbell", "arloq"];
 ///
 /// [`DomainError::AdapterTransport`] when the device list cannot be
 /// fetched.
-pub async fn discover_devices(client: &ArloClient) -> Result<Vec<DiscoveredDevice>, DomainError> {
-    let devices = client.get_devices().await.map_err(arlo_to_domain)?;
+pub async fn discover_devices(session: &ArloSession) -> Result<Vec<DiscoveredDevice>, DomainError> {
+    let devices = session.devices().await.map_err(arlo_to_domain)?;
     Ok(streamable(&devices))
 }
 

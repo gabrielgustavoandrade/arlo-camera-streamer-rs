@@ -11,13 +11,13 @@
 //! 3. Load and parse the TOML config.
 //! 4. Initialize GStreamer (must run before any `gstreamer::*` call).
 //! 5. Build [`Metrics`] + [`Readiness`]; pre-warm per-camera state rows.
-//! 6. Boot the arlo-rs client (`streamer_infra_arlo::boot::boot`) →
-//!    construct the three Arlo port adapters from the shared
-//!    [`std::sync::Arc<arlo_rs::client::ArloClient>`].
+//! 6. Log in to Arlo (`streamer_infra_arlo::boot::boot`) → construct the
+//!    Arlo port adapters on the shared [`ArloSession`].
 //! 7. Start the embedded RTSP server, build [`GstPipelineRegistry`],
 //!    and wrap it in a [`GstMediaMultiplexer`].
 //! 8. Spawn [`StreamerSystem`] (one orchestrator per camera + the
-//!    event router) with the metrics recorder injected.
+//!    event router) with the metrics recorder injected, and the task
+//!    that renews the Arlo session while every camera is idle.
 //! 9. Spawn the `connection_status` watcher → forwards Arlo bus state
 //!    to readiness, metrics, and the admin actor's shared atomic.
 //! 10. Spawn the ops HTTP server on `output.metrics_bind`
@@ -61,7 +61,7 @@ use streamer_domain::port::{
 };
 use streamer_infra_arlo::login_backoff::delay_after;
 use streamer_infra_arlo::{
-    ArloClient, ArloEventSourceAdapter, ArloModeAdapter, ArloThumbnailSourceAdapter,
+    ArloEventSourceAdapter, ArloModeAdapter, ArloSession, ArloThumbnailSourceAdapter,
     ArloUserViewSourceAdapter, ArloWebrtcSignalerAdapter, DeviceRegistry, LoginBackoff,
     SnapshotUrlCache, boot::boot, modes_write_enabled,
 };
@@ -382,28 +382,21 @@ async fn run(config: StreamerConfig, mut signals: ShutdownSignals) -> Result<()>
     // Arlo: failing after the login made a restart policy log in again and
     // again until Cloudflare blocked the address.
     let thumbnail_dir = thumbnail_dir(&config);
-    {
-        // Filesystem work stays off the runtime's worker threads.
-        let dir = thumbnail_dir.clone();
-        tokio::task::spawn_blocking(move || streamer_infra_media::prepare_thumbnail_dir(&dir))
-            .await
-            .context("thumbnail directory task")?
-            .with_context(|| format!("thumbnail directory {}", thumbnail_dir.display()))?;
-    }
+    prepare_thumbnails(thumbnail_dir.clone()).await?;
 
     // -- Arlo login, paced, then the adapters --
-    let Some(arlo_client) = login_paced(&config, &mut signals).await? else {
+    let Some(arlo_session) = login_paced(&config, &mut signals).await? else {
         info!("stopped before the Arlo login");
         return Ok(());
     };
-    let config = with_account_cameras(config, &arlo_client, &metrics).await?;
+    let config = with_account_cameras(config, &arlo_session, &metrics).await?;
     let ArloAdapters {
         event_source,
         signaler,
         thumbnails,
         user_views,
         modes,
-    } = arlo_adapters(&config, arlo_client)?;
+    } = arlo_adapters(&config, arlo_session.clone())?;
 
     // -- Media adapter --
     let pipeline_registry = Arc::new(GstPipelineRegistry::new(
@@ -443,6 +436,12 @@ async fn run(config: StreamerConfig, mut signals: ShutdownSignals) -> Result<()>
     let mqtt_task = mqtt.map(|setup| setup.spawn(admin_actor.clone(), mqtt_stop.clone()));
 
     // -- Background watchers --
+    let refresh_task = spawn_session_refresh(
+        arlo_session,
+        config.arlo.session_refresh(),
+        admin_actor.clone(),
+        shutdown.clone(),
+    );
     let conn_task = spawn_connection_watcher(
         event_source.clone(),
         metrics.clone(),
@@ -505,6 +504,12 @@ async fn run(config: StreamerConfig, mut signals: ShutdownSignals) -> Result<()>
         }
     })
     .await;
+    drain_stage("session-refresh", async {
+        if let Some(task) = refresh_task {
+            let _ = task.await;
+        }
+    })
+    .await;
     drain_stage("connection-watcher", async {
         let _ = conn_task.await;
     })
@@ -537,6 +542,16 @@ async fn run(config: StreamerConfig, mut signals: ShutdownSignals) -> Result<()>
     }
     info!("graceful shutdown complete");
     Ok(())
+}
+
+/// Make the thumbnail directory ready. Filesystem work stays off the
+/// runtime's worker threads.
+async fn prepare_thumbnails(dir: PathBuf) -> Result<()> {
+    let shown = dir.display().to_string();
+    tokio::task::spawn_blocking(move || streamer_infra_media::prepare_thumbnail_dir(&dir))
+        .await
+        .context("thumbnail directory task")?
+        .with_context(|| format!("thumbnail directory {shown}"))
 }
 
 /// Await a shutdown stage under [`SHUTDOWN_STAGE_TIMEOUT`], logging
@@ -632,7 +647,41 @@ fn spawn_connection_watcher(
     })
 }
 
-/// The Arlo-side ports, all on one authenticated client.
+/// Log in to Arlo again before the session runs out, while no camera is
+/// in use (ADR 0013). `None` when it is switched off.
+fn spawn_session_refresh(
+    session: Arc<ArloSession>,
+    every: Option<Duration>,
+    admin: Arc<dyn AdminControl>,
+    shutdown: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Some(every) = every else {
+        info!("scheduled Arlo session refresh is off; an ended session is renewed on demand");
+        return None;
+    };
+    Some(tokio::spawn(async move {
+        let idle = || async {
+            match admin.snapshot().await {
+                Ok(snapshot) => !snapshot
+                    .cameras
+                    .iter()
+                    .any(|camera| uses_arlo_session(&camera.state)),
+                Err(_) => false,
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = session.keep_fresh(every, idle) => {}
+        }
+    }))
+}
+
+/// Whether a camera in admin state `state` is streaming or about to.
+fn uses_arlo_session(state: &str) -> bool {
+    matches!(state, "live" | "activating")
+}
+
+/// The Arlo-side ports, all on one authenticated session.
 struct ArloAdapters {
     event_source: Arc<dyn ArloEventSource>,
     signaler: Arc<dyn WebrtcSignaler>,
@@ -650,7 +699,7 @@ struct ArloAdapters {
 async fn login_paced(
     config: &StreamerConfig,
     signals: &mut ShutdownSignals,
-) -> Result<Option<Arc<ArloClient>>> {
+) -> Result<Option<Arc<ArloSession>>> {
     let backoff = LoginBackoff::beside(&config.arlo.session_cache_path);
     let wait = backoff.remaining(SystemTime::now()).await;
     if !wait.is_zero() {
@@ -713,13 +762,13 @@ async fn pause_unless_stopped(pause: Duration, signals: &mut ShutdownSignals) ->
 /// lists cameras is returned as is.
 async fn with_account_cameras(
     mut config: StreamerConfig,
-    client: &ArloClient,
+    session: &ArloSession,
     metrics: &Metrics,
 ) -> Result<StreamerConfig> {
     if !config.cameras.is_empty() {
         return Ok(config);
     }
-    let devices = streamer_infra_arlo::discover_devices(client)
+    let devices = streamer_infra_arlo::discover_devices(session)
         .await
         .context("listing the account's cameras for an empty [[cameras]]")?;
     anyhow::ensure!(
@@ -744,7 +793,7 @@ async fn with_account_cameras(
     Ok(config)
 }
 
-fn arlo_adapters(config: &StreamerConfig, arlo_client: Arc<ArloClient>) -> Result<ArloAdapters> {
+fn arlo_adapters(config: &StreamerConfig, arlo_session: Arc<ArloSession>) -> Result<ArloAdapters> {
     // One shared HTTP client (https only, bounded in time and redirects)
     // so connection pooling kicks in across cameras when fetching
     // presigned thumbnail URLs.
@@ -755,20 +804,20 @@ fn arlo_adapters(config: &StreamerConfig, arlo_client: Arc<ArloClient>) -> Resul
     .context("failed to build the thumbnail HTTP client")?;
     // One shared device cache: stream requests resolve CameraId → Device
     // through it instead of hitting get_devices() on every live request.
-    let device_registry = Arc::new(DeviceRegistry::new(arlo_client.clone()));
+    let device_registry = Arc::new(DeviceRegistry::new(arlo_session.clone()));
     // Snapshot URLs announced on the bus, shared by the event adapter
     // (writer) and the thumbnail adapter (reader).
     let snapshots = Arc::new(SnapshotUrlCache::default());
     let event_source: Arc<dyn ArloEventSource> = Arc::new(ArloEventSourceAdapter::new(
-        arlo_client.clone(),
+        arlo_session.clone(),
         snapshots.clone(),
     ));
     let signaler: Arc<dyn WebrtcSignaler> = Arc::new(ArloWebrtcSignalerAdapter::new(
-        arlo_client.clone(),
+        arlo_session.clone(),
         device_registry.clone(),
     ));
     let thumbnails: Arc<dyn ArloThumbnailSource> = Arc::new(ArloThumbnailSourceAdapter::new(
-        arlo_client.clone(),
+        arlo_session.clone(),
         http,
         snapshots,
     ));
@@ -779,7 +828,7 @@ fn arlo_adapters(config: &StreamerConfig, arlo_client: Arc<ArloClient>) -> Resul
     info!(writes_enabled, "Arlo mode control");
     let modes: Arc<dyn ModeControl> = Arc::new(
         ArloModeAdapter::new(
-            arlo_client.clone(),
+            arlo_session.clone(),
             device_registry.clone(),
             config
                 .cameras
@@ -790,7 +839,7 @@ fn arlo_adapters(config: &StreamerConfig, arlo_client: Arc<ArloClient>) -> Resul
         .with_writes_enabled(writes_enabled),
     );
     let user_views: Arc<dyn UserViewSource> = Arc::new(ArloUserViewSourceAdapter::new(
-        arlo_client,
+        arlo_session,
         device_registry.clone(),
         &config.arlo.app_version,
     ));
@@ -1093,6 +1142,14 @@ mod tests {
         let shown = format!("{err:?}");
         assert!(!shown.contains("SECRET"), "{shown}");
         assert!(shown.contains("UTF-8"), "{shown}");
+    }
+
+    #[test]
+    fn the_session_is_not_refreshed_while_a_camera_streams_or_is_about_to() {
+        assert!(uses_arlo_session("live") && uses_arlo_session("activating"));
+        for state in ["idle", "battery-protect", "failed"] {
+            assert!(!uses_arlo_session(state), "{state}");
+        }
     }
 
     #[test]

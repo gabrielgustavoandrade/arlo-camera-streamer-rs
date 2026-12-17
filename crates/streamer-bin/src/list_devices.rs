@@ -20,10 +20,10 @@ use streamer_infra_arlo::{boot, discover_devices};
 ///
 /// Authentication or device-list failures, with context.
 pub async fn run(config: &StreamerConfig) -> Result<()> {
-    let client = boot(&config.arlo)
+    let session = boot(&config.arlo)
         .await
         .context("failed to sign in to Arlo")?;
-    let devices = discover_devices(&client)
+    let devices = discover_devices(&session)
         .await
         .context("failed to fetch the Arlo device list")?;
     print!("{}", render(&devices, &config.cameras));

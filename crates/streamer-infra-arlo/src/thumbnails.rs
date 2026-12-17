@@ -24,7 +24,6 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arlo_rs::client::ArloClient;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
@@ -37,6 +36,7 @@ use streamer_domain::thumbnail::check_thumbnail;
 
 use crate::arlo_api::ArloApi;
 use crate::error::arlo_to_domain;
+use crate::session::ArloSession;
 use crate::snapshot_cache::{SnapshotUrlCache, is_snapshot_url};
 
 /// Largest thumbnail body accepted. Arlo stills are a few hundred KiB;
@@ -177,13 +177,13 @@ pub struct ArloThumbnailSourceAdapter {
 }
 
 impl ArloThumbnailSourceAdapter {
-    /// Construct with a shared [`ArloClient`], a `reqwest` client and the
+    /// Construct with a shared [`ArloSession`], a `reqwest` client and the
     /// snapshot URL cache the event adapter fills. Sharing the
     /// `reqwest::Client` across cameras lets connection pooling kick in
     /// for the S3 endpoints serving the images.
     #[must_use]
     pub fn new(
-        client: Arc<ArloClient>,
+        client: Arc<ArloSession>,
         http: reqwest::Client,
         snapshots: Arc<SnapshotUrlCache>,
     ) -> Self {

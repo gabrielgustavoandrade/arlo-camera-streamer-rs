@@ -28,5 +28,9 @@ tokio-stream = { workspace = true }
 tracing      = { workspace = true }
 
 [dev-dependencies]
+axum   = { workspace = true }
 rstest = { workspace = true }
+# The HTTP transport of arlo-rs takes its browser profile from here.
+stealthscraper-rs  = { version = "1.0.1", default-features = false }
+tracing-subscriber = { workspace = true }
 tokio  = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

@@ -8,6 +8,7 @@
 //! [`DomainError::AdapterTransport`].
 
 use arlo_rs::error::ArloError;
+use arlo_rs::models::error_codes::ErrorAction;
 use streamer_domain::error::{DomainError, sanitize_reason};
 
 /// Arlo error code returned by `sipInfo` while the mobile app views the
@@ -36,7 +37,7 @@ const TOO_MANY_REQUESTS: u16 = 429;
 
 /// A 429, whether as a bare HTTP failure (Cloudflare's 1015 block page) or
 /// in an Arlo envelope.
-fn is_rate_limited(err: &ArloError) -> bool {
+pub(crate) fn is_rate_limited(err: &ArloError) -> bool {
     match err {
         ArloError::HttpError { status, .. } => status.as_u16() == TOO_MANY_REQUESTS,
         ArloError::ApiError { code, .. } => *code == i32::from(TOO_MANY_REQUESTS),
@@ -53,6 +54,79 @@ fn is_stream_busy(err: &ArloError) -> bool {
             ..
         }
     )
+}
+
+/// Arlo's code for "Your session has expired", seen on `sipInfo` with an
+/// HTTP 401 (2026-12-17). arlo-rs does not know it.
+const ARLO_SESSION_EXPIRED: u32 = 2015;
+
+/// Whether Arlo refused the session itself, so that only a new login
+/// helps.
+pub(crate) fn is_session_rejected(err: &ArloError) -> bool {
+    err.action() == ErrorAction::Reauth
+        || matches!(
+            err,
+            ArloError::ApiError {
+                error: Some(ARLO_SESSION_EXPIRED),
+                ..
+            }
+        )
+}
+
+/// Whether Arlo said in so many words that the session is over: an HTTP
+/// 401 or its own code. Other refusals [`is_session_rejected`] covers can
+/// be about the request.
+pub(crate) fn is_expired(err: &ArloError) -> bool {
+    is_session_rejected(err)
+        && match err {
+            ArloError::HttpError { status, .. } => status.as_u16() == 401,
+            ArloError::ApiError { code, error, .. } => {
+                *error == Some(ARLO_SESSION_EXPIRED) || (error.is_none() && *code == 401)
+            }
+            _ => false,
+        }
+}
+
+/// What Arlo answers on a dead session, for a call that is not sent
+/// because the session is known to be dead. The text is Arlo's: the
+/// container's log watcher restarts the daemon on it.
+pub(crate) fn session_expired() -> ArloError {
+    ArloError::ApiError {
+        code: 401,
+        error: Some(ARLO_SESSION_EXPIRED),
+        message: "Your session has expired.".to_string(),
+    }
+}
+
+/// The status and code of a failed Arlo call, for the log: never Arlo's
+/// words, which may name the account and which the container's log watcher
+/// reacts to.
+pub(crate) fn shape(err: &ArloError) -> String {
+    match err {
+        ArloError::HttpError { status, body } => {
+            let code = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| {
+                    let code = v
+                        .pointer("/data/error")
+                        .or_else(|| v.pointer("/meta/error"))?;
+                    code.as_u64()
+                        .or_else(|| code.as_str().and_then(|s| s.parse().ok()))
+                });
+            match code {
+                Some(code) => format!("HTTP {}, code {code}", status.as_u16()),
+                None => format!("HTTP {}", status.as_u16()),
+            }
+        }
+        ArloError::ApiError { code, error, .. } => match error {
+            Some(error) => format!("status {code}, code {error}"),
+            None => format!("status {code}"),
+        },
+        ArloError::NetworkError(_) => "network failure".to_string(),
+        ArloError::Timeout(_) => "timeout".to_string(),
+        ArloError::AuthError(_) => "login not possible".to_string(),
+        _ => "unexpected answer".to_string(),
+    }
 }
 
 #[cfg(test)]

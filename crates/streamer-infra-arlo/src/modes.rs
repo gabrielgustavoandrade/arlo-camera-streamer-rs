@@ -43,6 +43,7 @@ use streamer_domain::error::sanitize_reason;
 use streamer_domain::port::ModeControl;
 
 use crate::device_registry::DeviceRegistry;
+use crate::session::ArloSession;
 
 const ACTIVE_MODE_PATH: &str = "/hmsweb/automation/v3/activeMode";
 /// `mode` value of an `activeMode` that selects per-device custom modes.
@@ -189,6 +190,13 @@ fn envelope(body: &str) -> Result<Value, ArloError> {
         error,
         message,
     })
+}
+
+/// The refusal inside a response that came with an HTTP 200, if any.
+pub(crate) fn refused_in_envelope(body: &str) -> Option<ArloError> {
+    envelope(body)
+        .err()
+        .filter(|e| matches!(e, ArloError::ApiError { .. }))
 }
 
 /// One location of the account.
@@ -466,7 +474,7 @@ impl ArloModeAdapter {
     /// `cameras` are the served ones, in configuration order.
     #[must_use]
     pub fn new(
-        client: Arc<ArloClient>,
+        client: Arc<ArloSession>,
         registry: Arc<DeviceRegistry>,
         cameras: Vec<CameraId>,
     ) -> Self {

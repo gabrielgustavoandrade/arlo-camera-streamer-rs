@@ -21,7 +21,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arlo_rs::client::ArloClient;
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -35,6 +34,7 @@ use crate::arlo_api::{ArloApi, SignalingSession};
 use crate::device_registry::DeviceRegistry;
 use crate::error::arlo_to_domain;
 use crate::ice::usable_ice_servers;
+use crate::session::ArloSession;
 
 /// Adapter exposing arlo-rs's WebRTC signaling as the domain
 /// [`WebrtcSignaler`] port, owning the per-camera signaling socket.
@@ -47,10 +47,10 @@ pub struct ArloWebrtcSignalerAdapter {
 }
 
 impl ArloWebrtcSignalerAdapter {
-    /// Construct from a shared, authenticated [`ArloClient`] handle and
+    /// Construct from a shared, authenticated [`ArloSession`] handle and
     /// the shared [`DeviceRegistry`] used to resolve camera ids.
     #[must_use]
-    pub fn new(client: Arc<ArloClient>, devices: Arc<DeviceRegistry>) -> Self {
+    pub fn new(client: Arc<ArloSession>, devices: Arc<DeviceRegistry>) -> Self {
         Self::with_api(client, devices)
     }
 

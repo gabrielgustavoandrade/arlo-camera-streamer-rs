@@ -34,7 +34,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arlo_rs::client::ArloClient;
 use arlo_rs::events::ConnectionState as ArloConnectionState;
 use arlo_rs::models::events::ArloEvent;
 use async_trait::async_trait;
@@ -52,6 +51,7 @@ use crate::error::arlo_to_domain;
 use crate::event_mapper::{
     activity_state, device_resource_id, map_event, property_keys, snapshot_url,
 };
+use crate::session::ArloSession;
 use crate::snapshot_cache::SnapshotUrlCache;
 
 /// Adapter that exposes the arlo-rs MQTT event bus as the domain
@@ -62,13 +62,13 @@ pub struct ArloEventSourceAdapter {
 }
 
 impl ArloEventSourceAdapter {
-    /// Construct from a shared [`ArloClient`] handle. The client must
+    /// Construct from a shared [`ArloSession`] handle. The client must
     /// already be authenticated; the adapter does not boot the bus by
     /// itself — `events()` does that on first use. Snapshot URLs seen on
     /// the bus are recorded in `snapshots`, shared with the thumbnail
     /// adapter.
     #[must_use]
-    pub fn new(client: Arc<ArloClient>, snapshots: Arc<SnapshotUrlCache>) -> Self {
+    pub fn new(client: Arc<ArloSession>, snapshots: Arc<SnapshotUrlCache>) -> Self {
         Self::with_api(client, snapshots)
     }
 
