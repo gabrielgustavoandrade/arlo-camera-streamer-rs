@@ -19,6 +19,20 @@ password_env       = "ARLO_PASSWORD"
 # here so the second factor is only asked once. Path must be readable +
 # writable by the streamer process. Permissions are forced to 0600.
 session_cache_path = "/var/lib/arlo-streamer/session.json"
+# The browser identity presented to Arlo (User-Agent and device id), created
+# on the first start and kept for ever: Arlo's "trust this browser" is tied
+# to it, and losing it costs a one-time code (ADR 0013). Mode 0600. Keep it
+# on the same persistent volume. Default: identity.json beside the session
+# cache.
+# identity_path = "/var/lib/arlo-streamer/identity.json"
+# Present this desktop Chrome User-Agent instead of the stored one. Arlo
+# asks for one more code after a change.
+# user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
+# Renew the Arlo login after this many minutes, while no camera is live, so
+# it never expires under a motion event. 0 = only when Arlo rejects it.
+# session_refresh_mins = 90
+# The env vars ARLO_SESSION_CACHE_PATH, ARLO_IDENTITY_PATH, ARLO_USER_AGENT
+# and ARLO_SESSION_REFRESH_MINS override these four keys.
 # Arlo app version the daemon identifies as when it fetches the stream of a
 # live view you started in the app, to relay it (ADR 0007). Arlo hands that
 # identity an RTSPS stream; a browser identity gets an unplayable DASH URL.

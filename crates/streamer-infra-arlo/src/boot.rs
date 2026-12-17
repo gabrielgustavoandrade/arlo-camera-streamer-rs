@@ -325,6 +325,9 @@ mod tests {
             session_cache_path: PathBuf::from("/tmp/session.json"),
             app_version: "6.46.0".to_string(),
             watch_along_cert_sha256: None,
+            identity_path: None,
+            user_agent: None,
+            session_refresh_mins: 90,
             mfa: MfaConfig::Email(EmailMfaConfig {
                 host: Some("imap.example.com".to_string()),
                 provider: None,

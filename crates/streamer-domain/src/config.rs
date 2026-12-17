@@ -270,6 +270,23 @@ pub struct ArloConfig {
     /// with the hostname check waived (the host is a raw IP).
     #[serde(default)]
     pub watch_along_cert_sha256: Option<String>,
+    /// File holding the browser identity presented to Arlo (User-Agent
+    /// and device id), kept for ever so Arlo goes on trusting it
+    /// (ADR 0013). Unset: `identity.json` beside `session_cache_path`.
+    /// Env override: [`ENV_IDENTITY_PATH`].
+    #[serde(default)]
+    pub identity_path: Option<PathBuf>,
+    /// User-Agent to present to Arlo instead of the stored one. Arlo asks
+    /// for one more code after a change. Env override:
+    /// [`ENV_USER_AGENT`].
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    /// Minutes between renewals of the Arlo login while every camera is
+    /// idle; sooner when Arlo announces a shorter session. `0` turns them
+    /// off (a rejected session is still renewed on demand). Env override:
+    /// [`ENV_SESSION_REFRESH_MINS`].
+    #[serde(default = "default_session_refresh_mins")]
+    pub session_refresh_mins: u32,
     /// MFA strategy for cold-start (when session cache is missing or
     /// expired).
     pub mfa: MfaConfig,
@@ -499,6 +516,121 @@ impl HlsOutput {
     }
 }
 
+/// Env var overriding [`ArloConfig::session_cache_path`].
+pub const ENV_SESSION_CACHE_PATH: &str = "ARLO_SESSION_CACHE_PATH";
+/// Env var overriding [`ArloConfig::identity_path`].
+pub const ENV_IDENTITY_PATH: &str = "ARLO_IDENTITY_PATH";
+/// Env var overriding [`ArloConfig::user_agent`].
+pub const ENV_USER_AGENT: &str = "ARLO_USER_AGENT";
+/// Env var overriding [`ArloConfig::session_refresh_mins`].
+pub const ENV_SESSION_REFRESH_MINS: &str = "ARLO_SESSION_REFRESH_MINS";
+
+/// Default [`ArloConfig::session_refresh_mins`]: Arlo was seen to end
+/// sessions after two to three hours (2026-12-17).
+pub const DEFAULT_SESSION_REFRESH_MINS: u32 = 90;
+/// Shortest refresh interval accepted: each refresh is a login.
+pub const MIN_SESSION_REFRESH_MINS: u32 = 10;
+/// Longest refresh interval accepted: a day.
+pub const MAX_SESSION_REFRESH_MINS: u32 = 1440;
+/// Longest User-Agent accepted.
+const MAX_USER_AGENT_LEN: usize = 512;
+
+const fn default_session_refresh_mins() -> u32 {
+    DEFAULT_SESSION_REFRESH_MINS
+}
+
+/// Whether `user_agent` can be presented to Arlo: one line of printable
+/// ASCII naming a Chrome version, from which the HTTP client derives the
+/// client hints and the TLS fingerprint that go with it.
+#[must_use]
+pub fn is_usable_user_agent(user_agent: &str) -> bool {
+    user_agent.len() <= MAX_USER_AGENT_LEN
+        && user_agent.bytes().all(|b| (b' '..=b'~').contains(&b))
+        && user_agent
+            .split_once("Chrome/")
+            .is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+impl ArloConfig {
+    /// Apply the `ARLO_*` overrides found through `lookup` (the process
+    /// environment in production). Blank values count as unset.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::InvalidConfig`] when the refresh interval is not a
+    /// number. Ranges are checked by [`StreamerConfig::validate`].
+    pub fn apply_env(
+        &mut self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), DomainError> {
+        let value = |name: &str| {
+            lookup(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(path) = value(ENV_SESSION_CACHE_PATH) {
+            self.session_cache_path = PathBuf::from(path);
+        }
+        if let Some(path) = value(ENV_IDENTITY_PATH) {
+            self.identity_path = Some(PathBuf::from(path));
+        }
+        if let Some(user_agent) = value(ENV_USER_AGENT) {
+            self.user_agent = Some(user_agent);
+        }
+        if let Some(mins) = value(ENV_SESSION_REFRESH_MINS) {
+            self.session_refresh_mins = mins.parse().map_err(|_| {
+                DomainError::InvalidConfig(format!(
+                    "{ENV_SESSION_REFRESH_MINS} is not a number of minutes"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Where the browser identity is kept.
+    #[must_use]
+    pub fn identity_file(&self) -> PathBuf {
+        self.identity_path
+            .clone()
+            .unwrap_or_else(|| self.session_cache_path.with_file_name("identity.json"))
+    }
+
+    /// The pause between scheduled login renewals; `None` when off.
+    #[must_use]
+    pub fn session_refresh(&self) -> Option<Duration> {
+        (self.session_refresh_mins > 0)
+            .then(|| Duration::from_secs(u64::from(self.session_refresh_mins) * 60))
+    }
+
+    fn validate_identity(&self) -> Result<(), DomainError> {
+        if self.identity_file() == self.session_cache_path {
+            return Err(DomainError::InvalidConfig(
+                "arlo.identity_path and arlo.session_cache_path must be different files"
+                    .to_string(),
+            ));
+        }
+        if self
+            .user_agent
+            .as_deref()
+            .is_some_and(|ua| !is_usable_user_agent(ua))
+        {
+            return Err(DomainError::InvalidConfig(
+                "arlo.user_agent must be a desktop Chrome User-Agent in printable ASCII \
+                 (it names `Chrome/<version>`)"
+                    .to_string(),
+            ));
+        }
+        let mins = self.session_refresh_mins;
+        if mins != 0 && !(MIN_SESSION_REFRESH_MINS..=MAX_SESSION_REFRESH_MINS).contains(&mins) {
+            return Err(DomainError::InvalidConfig(format!(
+                "arlo.session_refresh_mins = {mins}: 0 (off) or \
+                 {MIN_SESSION_REFRESH_MINS} to {MAX_SESSION_REFRESH_MINS}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn default_app_version() -> String {
     "6.46.0".to_string()
 }
@@ -669,6 +801,7 @@ impl StreamerConfig {
     /// Every `*password_env` names an environment variable.
     fn validate_password_envs(&self) -> Result<(), DomainError> {
         validate_env_name("arlo.password_env", &self.arlo.password_env)?;
+        self.arlo.validate_identity()?;
         if let MfaConfig::Email(EmailMfaConfig {
             password_env: Some(name),
             ..
@@ -809,6 +942,93 @@ mod tests {
             err.contains("mqtt.password_env") && !err.contains("s3cret"),
             "{err}"
         );
+    }
+
+    fn example_arlo() -> ArloConfig {
+        let raw = include_str!("../../../config/streamer.example.toml");
+        let cfg: StreamerConfig = toml::from_str(raw).expect("parses");
+        cfg.arlo
+    }
+
+    #[test]
+    fn the_identity_file_defaults_to_a_neighbour_of_the_session_cache() {
+        let arlo = example_arlo();
+        assert_eq!(
+            arlo.identity_file(),
+            PathBuf::from("/var/lib/arlo-streamer/identity.json")
+        );
+        assert_eq!(arlo.session_refresh(), Some(Duration::from_secs(90 * 60)));
+    }
+
+    #[test]
+    fn the_environment_overrides_the_arlo_paths_agent_and_refresh() {
+        let mut arlo = example_arlo();
+        arlo.apply_env(|name| {
+            Some(
+                match name {
+                    ENV_SESSION_CACHE_PATH => "/data/state/session.json",
+                    ENV_IDENTITY_PATH => "/data/id/identity.json",
+                    ENV_USER_AGENT => " Mozilla/5.0 Chrome/150.0.0.0 ",
+                    ENV_SESSION_REFRESH_MINS => "0",
+                    other => panic!("unexpected lookup: {other}"),
+                }
+                .to_string(),
+            )
+        })
+        .expect("applies");
+        assert_eq!(
+            arlo.session_cache_path,
+            PathBuf::from("/data/state/session.json")
+        );
+        assert_eq!(
+            arlo.identity_file(),
+            PathBuf::from("/data/id/identity.json")
+        );
+        assert_eq!(
+            arlo.user_agent.as_deref(),
+            Some("Mozilla/5.0 Chrome/150.0.0.0")
+        );
+        assert_eq!(arlo.session_refresh(), None, "0 turns the refresh off");
+    }
+
+    #[test]
+    fn blank_overrides_are_ignored_and_a_bad_number_is_refused() {
+        let mut arlo = example_arlo();
+        arlo.apply_env(|_| Some("  ".to_string())).expect("applies");
+        assert_eq!(
+            arlo.session_cache_path,
+            PathBuf::from("/var/lib/arlo-streamer/session.json")
+        );
+        assert_eq!(arlo.user_agent, None);
+        let err = arlo
+            .apply_env(|name| (name == ENV_SESSION_REFRESH_MINS).then(|| "soon".to_string()))
+            .unwrap_err();
+        assert!(err.to_string().contains(ENV_SESSION_REFRESH_MINS));
+    }
+
+    #[test]
+    fn an_unusable_identity_setting_is_refused_at_load() {
+        let raw = include_str!("../../../config/streamer.example.toml");
+        let good: StreamerConfig = toml::from_str(raw).expect("parses");
+        for ua in ["", "curl/8.0", "Chrome/x", "Chrome/153\r\nX-Evil: 1"] {
+            let mut cfg = good.clone();
+            cfg.arlo.user_agent = Some(ua.to_string());
+            assert!(cfg.validate().is_err(), "{ua:?}");
+        }
+        let mut cfg = good.clone();
+        cfg.arlo.identity_path = Some(cfg.arlo.session_cache_path.clone());
+        assert!(cfg.validate().is_err(), "one file cannot be both");
+        for (mins, ok) in [
+            (0, true),
+            (9, false),
+            (10, true),
+            (1440, true),
+            (1441, false),
+        ] {
+            let mut cfg = good.clone();
+            cfg.arlo.session_refresh_mins = mins;
+            assert_eq!(cfg.validate().is_ok(), ok, "{mins}");
+        }
     }
 
     #[test]

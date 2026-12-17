@@ -822,7 +822,7 @@ async fn load_config(path: &std::path::Path) -> Result<StreamerConfig> {
         .with_context(|| format!("failed to read config file: {}", path.display()))?;
     // toml's own error text quotes the offending line, and with it a
     // password typed into the file; only its message and position go out.
-    let cfg: StreamerConfig = toml::from_str(&raw).map_err(|e| {
+    let mut cfg: StreamerConfig = toml::from_str(&raw).map_err(|e| {
         anyhow::anyhow!(
             "failed to parse config {}: {}{}",
             path.display(),
@@ -832,6 +832,9 @@ async fn load_config(path: &std::path::Path) -> Result<StreamerConfig> {
                 .unwrap_or_default()
         )
     })?;
+    cfg.arlo
+        .apply_env(|name| std::env::var(name).ok())
+        .context("environment overrides of [arlo]")?;
     cfg.validate()
         .with_context(|| format!("invalid config: {}", path.display()))?;
     Ok(cfg)
