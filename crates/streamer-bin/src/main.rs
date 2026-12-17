@@ -63,7 +63,7 @@ use streamer_infra_arlo::login_backoff::delay_after;
 use streamer_infra_arlo::{
     ArloClient, ArloEventSourceAdapter, ArloModeAdapter, ArloThumbnailSourceAdapter,
     ArloUserViewSourceAdapter, ArloWebrtcSignalerAdapter, DeviceRegistry, LoginBackoff,
-    SnapshotUrlCache, boot::boot,
+    SnapshotUrlCache, boot::boot, modes_write_enabled,
 };
 use streamer_infra_media::encoder::{EncoderBackend, EncoderPlan, VideoEncoding};
 use streamer_infra_media::{GstMediaMultiplexer, GstPipelineRegistry, RtspServer};
@@ -775,15 +775,20 @@ fn arlo_adapters(config: &StreamerConfig, arlo_client: Arc<ArloClient>) -> Resul
     // The user's live view in the Arlo app, relayed from its watch-along
     // stream (ADR 0007).
     // The account's arm / standby mode, behind `/admin/mode`.
-    let modes: Arc<dyn ModeControl> = Arc::new(ArloModeAdapter::new(
-        arlo_client.clone(),
-        device_registry.clone(),
-        config
-            .cameras
-            .iter()
-            .map(|camera| camera.arlo_device_id.clone())
-            .collect(),
-    ));
+    let writes_enabled = modes_write_enabled(std::env::var("MODES_WRITE_ENABLED").ok().as_deref());
+    info!(writes_enabled, "Arlo mode control");
+    let modes: Arc<dyn ModeControl> = Arc::new(
+        ArloModeAdapter::new(
+            arlo_client.clone(),
+            device_registry.clone(),
+            config
+                .cameras
+                .iter()
+                .map(|camera| camera.arlo_device_id.clone())
+                .collect(),
+        )
+        .with_writes_enabled(writes_enabled),
+    );
     let user_views: Arc<dyn UserViewSource> = Arc::new(ArloUserViewSourceAdapter::new(
         arlo_client,
         device_registry.clone(),

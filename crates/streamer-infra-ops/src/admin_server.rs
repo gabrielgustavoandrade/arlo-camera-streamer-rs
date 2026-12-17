@@ -341,7 +341,7 @@ fn admin_error_to_response(err: AdminError) -> Response {
             (StatusCode::NOT_FOUND, format!("unknown camera: {id}")).into_response()
         }
         AdminError::Unavailable(msg) => {
-            warn!(error = %msg, "admin: orchestrator unavailable");
+            warn!(error = %msg, "admin: request unavailable");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("unavailable: {msg}"),
@@ -357,6 +357,9 @@ fn admin_error_to_response(err: AdminError) -> Response {
             format!("rate limited: {msg}"),
         )
             .into_response(),
+        AdminError::Refused(msg) => {
+            (StatusCode::CONFLICT, format!("refused: {msg}")).into_response()
+        }
     }
 }
 
@@ -657,6 +660,16 @@ mod tests {
             assert!(reply.contains(mode.as_str()), "{reply}");
         }
         assert_eq!(*modes.set_calls.lock().await, ArmMode::ALL.to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_is_a_conflict() {
+        let (server, modes) = mode_server();
+        *modes.error.lock().await = Some(AdminError::Refused("disabled here".to_string()));
+        let (status, body) =
+            mode_request(&server, "POST", Some(TOKEN), r#"{"mode":"standby"}"#).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, "refused: disabled here");
     }
 
     #[tokio::test]

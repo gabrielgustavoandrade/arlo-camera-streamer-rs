@@ -520,7 +520,7 @@ Stream URL pattern: `rtsp://<host>:<rtsp.bind>/<cameras.stream_name>`.
 | `POST /admin/cameras/{id}/wake` (port 9091) | Bearer | Inject a synthetic motion event; `429` within 30 s of the previous session's end (or failed attempt). Each activation also costs 15 s of the daily budget, and needs 30 s of it left. |
 | `POST /admin/cameras/{id}/idle` (port 9091) | Bearer | Force the camera back to `Idle`. A session with current motion is not cut: only a manual hold is dropped. |
 | `GET /admin/mode` (port 9091) | Bearer | `{"mode":"armAway"\|"armHome"\|"standby"\|"<other>"\|null,"revision":N\|null}` of the cameras' location (ADR 0012). |
-| `POST /admin/mode` (port 9091) | Bearer | Body `{"mode":"armAway"\|"armHome"\|"standby"}`; answers the new state. `400` for anything else, `429` while a change is in flight or within 5 s of one, `503` when Arlo cannot be reached. |
+| `POST /admin/mode` (port 9091) | Bearer | Body `{"mode":"armAway"\|"armHome"\|"standby"}`; answers the new state. `400` for anything else, `429` while a change is in flight or within 5 s of one, `409` when changes are disabled (env `MODES_WRITE_ENABLED=false`; default enabled) or the current mode is custom/unknown, `503` when Arlo cannot be reached or the change is unconfirmed. |
 
 ```bash
 curl -H "Authorization: Bearer $STREAMER_ADMIN_TOKEN" \

@@ -24,6 +24,7 @@ use crate::camera::{CameraId, StreamName};
 /// | `UnknownCamera` | `404 Not Found`        |
 /// | `Unavailable`   | `503 Service Unavailable` |
 /// | `Internal`      | `500 Internal Server Error` |
+/// | `Refused`       | `409 Conflict` |
 #[derive(Debug, Error)]
 pub enum AdminError {
     /// Camera id not configured. The user typed a wrong id.
@@ -43,6 +44,11 @@ pub enum AdminError {
     /// too soon after the previous session. Retry after the given time.
     #[error("rate limited: {0}")]
     RateLimited(String),
+
+    /// The request is valid but this daemon will not do it (changes
+    /// disabled, or the current state could not be restored).
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 /// The three Arlo modes the admin API can switch to (the app's "Arm

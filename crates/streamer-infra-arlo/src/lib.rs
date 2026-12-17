@@ -41,7 +41,7 @@ pub use device_registry::DeviceRegistry;
 pub use discovery::discover_devices;
 pub use events::ArloEventSourceAdapter;
 pub use login_backoff::LoginBackoff;
-pub use modes::ArloModeAdapter;
+pub use modes::{ArloModeAdapter, modes_write_enabled};
 pub use snapshot_cache::SnapshotUrlCache;
 pub use stream_requester::ArloWebrtcSignalerAdapter;
 pub use thumbnails::ArloThumbnailSourceAdapter;

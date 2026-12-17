@@ -19,15 +19,31 @@ locked phone or a closed page ended the session after about a minute.
 ## Decision
 
 - A new port, `ModeControl`, implemented in `streamer-infra-arlo` and
-  served as `GET`/`POST /admin/mode`. Writes use arlo-rs
-  `set_mode_by_name`; the read of `automation/v3/activeMode` is ours. The
+  served as `GET`/`POST /admin/mode`. The
   location is the one listing the first served camera's gateway
-  (`parent_id`, the camera itself when self-hosted).
-- One change at a time, 5 s apart, 20 s bound; one retry on a stale
-  revision.
+  (`parent_id`, the camera itself when self-hosted); owned before shared.
+- The adapter sends the requests itself on the client's session: arlo-rs
+  0.3.4 reads only one of the location shapes and ignores the `PUT`'s body.
+  It accepts `userLocations`/`sharedLocations` (pyaarlo, Scrypted),
+  `locations` and a bare array.
+- Write: `PUT activeMode?locationId&revision=<revision just read>` with
+  `{"mode": …}`, as pyaarlo and Scrypted do; `revision + 1` (Scrypted's
+  revision) only after a stale refusal that left the revision unchanged.
+  `x-forwarded-user` is not sent (no public way through arlo-rs).
+- Success needs an accepting body and a read-back that shows the mode;
+  otherwise the change is "unconfirmed".
+- A custom or unknown current mode is never switched away from.
+  `MODES_WRITE_ENABLED=false` refuses all changes.
+- One change at a time, 5 s apart; one read at a time, kept 12 s, failures
+  15 s doubling to 5 min (5 min at once after a rate limit).
+- Errors are fixed text and numbers: Arlo's words reach no log line.
 - A session started by a wake is held `manual_live_secs` (300) from the
   attach, never past `max_continuous_live`. A wake during a running motion
   session still only refreshes its debounce.
+- The end of a hold is an ordinary cooldown end (motion is not held off);
+  recent real motion continues under the debounce and cap.
+- `idle` drops the hold but leaves a session with current motion to its
+  cooldown.
 
 ## Consequences
 
