@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET` / `POST /admin/mode`: read and switch the Arlo mode (`armAway`,
   `armHome`, `standby`) of the cameras' location (ADR 0012).
 - `cooldown.manual_live_secs` (default 300).
+- The Arlo session is renewed without a restart: on demand when Arlo
+  refuses a call, which is then repeated, and ahead of time while no
+  camera is in use (`arlo.session_refresh_mins`, default 90, 0 = off)
+  (ADR 0013).
+- `arlo.identity_path` and `arlo.user_agent`. These, the session cache
+  path and the refresh interval can also be set with `ARLO_IDENTITY_PATH`,
+  `ARLO_USER_AGENT`, `ARLO_SESSION_CACHE_PATH` and
+  `ARLO_SESSION_REFRESH_MINS`.
+
+### Fixed
+- The daemon presented one of three browsers at random at each start, and
+  Arlo often asked for a new one-time code. It now keeps one, in
+  `identity.json` beside the session cache. The first start after the
+  upgrade may ask for one more code.
 
 ### Changed
 - A session started by `wake` is held for `manual_live_secs` instead of

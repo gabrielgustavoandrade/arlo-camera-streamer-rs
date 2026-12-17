@@ -179,6 +179,9 @@ budget and probe 0 to 86400 s).
 | `arlo.email`                        | string         | (required)           | Arlo cloud account email.                                |
 | `arlo.password_env`                 | string         | (required)           | Env var name holding the password.                       |
 | `arlo.session_cache_path`           | path           | (required)           | Persisted session token — survives restarts. The idle thumbnails live in a `thumbnails/` directory beside it (created owner-only at boot). |
+| `arlo.identity_path`                | path           | `identity.json` beside the session cache | The browser identity (User-Agent, device id) Arlo trusts, created once. Keep it on the same volume: without it Arlo may ask for a new code (ADR 0013). Env: `ARLO_IDENTITY_PATH`. |
+| `arlo.user_agent`                   | string         | (stored)             | Present this desktop Chrome User-Agent instead. Arlo may ask for one code after a change. Env: `ARLO_USER_AGENT`. |
+| `arlo.session_refresh_mins`         | integer        | `90`                 | Log in again after this long, while no camera is live; `0` = only when Arlo refuses the session. `0` or 10–1440. Env: `ARLO_SESSION_REFRESH_MINS`. |
 | `arlo.watch_along_cert_sha256`      | hex string     | (unset)              | Pin the watch-along host's certificate (SHA-256) instead of verifying its chain; only when the log says the chain is not trusted (ADR 0007). |
 | `arlo.app_version`                  | string         | `6.46.0`             | Arlo app version the daemon identifies as when fetching the stream of a view you started in the app (ADR 0007). |
 | `arlo.mfa.kind`                     | `email`/`push`/`sms` | (required)     | Second factor. `email` and `push` run headless; `sms` prompts on stdin. |
@@ -858,10 +861,12 @@ on `/metrics` the same for a dashboard.
   `start_stream` and will delay or block live activations.
 - **Battery drain is real.** A `daily_live_budget` of 0 means no cap.
   Start with `300–600` secs/day per camera until you've measured.
-- **MFA via IMAP is one-shot per cold-start.** Once the session token
-  in `session_cache_path` is valid, the IMAP poll is dormant. If you
-  rotate the Arlo password the cache is invalidated and IMAP MFA runs
-  again — make sure that mailbox is reachable.
+- **Arlo ends a session every few hours.** The daemon then logs in again
+  by itself, normally as the browser Arlo already trusts, without a code
+  ([ADR 0013](./docs/adr/0013-login-that-survives-restarts-and-expiry.md)).
+  When Arlo does ask for a code, the IMAP mailbox is read again: keep it
+  reachable. Without IMAP a person is needed, and the daemon does not
+  request a code by itself after the start.
 - **RTSP latency** is typically 2–4 s during live, dominated by the
   Arlo cloud's H.264 chunk size, not by us.
 - **Splice strategy is a seamless `input-selector`.** Idle↔Live

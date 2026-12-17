@@ -25,6 +25,11 @@ tokens, cookies, per-call SIP passwords, egress tokens, presigned URLs.
   device id gets code 9204 or 9261 ("Invalid factor data", 2026-10-03)
   from the trusted-browser probe: that means "not trusted yet", not a
   failure.
+- The trust probably also depends on the User-Agent: with a random one per
+  process, two of six restarts skipped the code (2026-12-17). The daemon
+  keeps one (ADR 0013).
+- A session ends after two to three hours: `sipInfo` then answers HTTP 401
+  with `data.error` `"2015"`, "Your session has expired." (2026-12-17).
 - Arlo's Cloudflare edge answers a burst of logins with HTTP 429, error
   1015, and each new attempt prolongs the block (2026-10-09, a crash
   loop). It lifts after a while without attempts.

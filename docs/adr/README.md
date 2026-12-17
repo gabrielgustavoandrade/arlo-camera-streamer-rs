@@ -19,6 +19,7 @@ real camera is recorded in [`../VALIDATION.md`](../VALIDATION.md).
 | [0010](./0010-idle-picture-drawn-once-a-second.md) | The idle picture is drawn once a second, not every frame | accepted | 2026-10-11 |
 | [0011](./0011-media-control-thread-and-bounded-activation.md) | A control thread per camera for GStreamer, and a bounded activation | accepted | 2026-11-19 |
 | [0012](./0012-arm-modes-and-held-manual-sessions.md) | Arm modes over the admin API, and manual wakes held for a set length | accepted | 2026-12-16 |
+| [0013](./0013-login-that-survives-restarts-and-expiry.md) | A login that survives restarts and expiry | accepted | 2026-12-17 |
 
 ## Writing one
 
