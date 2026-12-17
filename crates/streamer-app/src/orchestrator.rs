@@ -212,6 +212,10 @@ pub struct CameraOrchestrator {
     manual_hold: Duration,
     /// The current activation was asked for by a manual wake.
     manual_requested: bool,
+    /// When the last real motion, audio or ring pulse arrived.
+    last_real_motion: Option<Instant>,
+    /// `debounce_secs`: how long a real pulse counts as current motion.
+    motion_cooldown: Duration,
     /// When the running manually woken session ends; `Some` iff live with
     /// one. Motion silence does not end it.
     manual_until: Option<Instant>,
@@ -336,6 +340,8 @@ impl CameraOrchestrator {
                     .min(config.cooldown.max_continuous_live),
             ),
             manual_requested: false,
+            last_real_motion: None,
+            motion_cooldown: Duration::from_secs(config.cooldown.debounce_secs),
             manual_until: None,
             session_source: None,
             user_view_retry_after: None,
@@ -634,7 +640,20 @@ impl CameraOrchestrator {
         now() + Duration::from_millis(u64::try_from(delta_ms).unwrap_or(0) + 1)
     }
 
+    /// Whether a real pulse (motion, audio, ring) arrived within the
+    /// cooldown. Admin wakes do not count.
+    fn motion_active(&self) -> bool {
+        self.last_real_motion
+            .is_some_and(|at| now().saturating_duration_since(at) < self.motion_cooldown)
+    }
+
     async fn handle_event(&mut self, event: CameraEvent) -> Result<(), DomainError> {
+        if matches!(
+            event,
+            CameraEvent::Motion { .. } | CameraEvent::Audio { .. } | CameraEvent::Ring { .. }
+        ) {
+            self.last_real_motion = Some(now());
+        }
         let signal = match event {
             CameraEvent::Motion { .. } => {
                 let Some(signal) = self.motion_signal("motion") else {
@@ -976,7 +995,14 @@ impl CameraOrchestrator {
                     if now() < until {
                         return Ok(());
                     }
-                    StateTransition::MaxLiveExceeded
+                    // The hold is over. Recent real motion keeps the session
+                    // under the normal cooldown and cap; otherwise it ends
+                    // without the motion hold-off of a capped session.
+                    if self.motion_active() {
+                        self.manual_until = None;
+                        return Ok(());
+                    }
+                    StateTransition::CooldownExpired
                 } else {
                     match self.debouncer.poll(now()) {
                         DebouncerVerdict::DebounceExpired => StateTransition::CooldownExpired,
@@ -3550,6 +3576,56 @@ mod tests {
         assert!(!detached(&media).await, "live at 100 s");
         advance_secs(21).await;
         assert!(detached(&media).await, "ends at 120 s despite the wakes");
+
+        token.cancel();
+        handle.await.unwrap();
+    }
+
+    /// M1: the end of a held live view must not arm the hold-off that
+    /// follows a capped motion session.
+    #[tokio::test(start_paused = true)]
+    async fn motion_right_after_a_held_view_is_recorded() {
+        for (manual, max) in [(120, 300), (300, 300)] {
+            let cfg = manual_cfg(manual, max);
+            let sr = StubSignaler::with_responses(vec![Ok(ok_answer()), Ok(ok_answer())]);
+            let media = RecordingMedia::new();
+            let (orch, tx, admin_tx, token) = build_with_admin(&cfg, sr.clone(), media.clone());
+            let handle = tokio::spawn(orch.run());
+
+            admin_wake(&admin_tx).await;
+            settle().await;
+            advance_secs(manual + 1).await;
+            assert!(detached(&media).await);
+            advance_secs(10).await;
+            send(&tx, motion()).await;
+            assert_eq!(
+                sr.call_count().await,
+                2,
+                "manual={manual}: motion starts a session"
+            );
+
+            token.cancel();
+            handle.await.unwrap();
+        }
+    }
+
+    /// Motion just before the hold ends keeps the normal cooldown.
+    #[tokio::test(start_paused = true)]
+    async fn motion_near_the_end_of_a_hold_is_not_cut() {
+        let cfg = manual_cfg(120, 300);
+        let sr = StubSignaler::with_responses(vec![Ok(ok_answer())]);
+        let media = RecordingMedia::new();
+        let (orch, tx, admin_tx, token) = build_with_admin(&cfg, sr, media.clone());
+        let handle = tokio::spawn(orch.run());
+
+        admin_wake(&admin_tx).await;
+        settle().await;
+        advance_secs(115).await;
+        send(&tx, motion()).await;
+        advance_secs(50).await;
+        assert!(!detached(&media).await, "live 50 s after the pulse");
+        advance_secs(11).await;
+        assert!(detached(&media).await, "ends at the cooldown");
 
         token.cancel();
         handle.await.unwrap();
